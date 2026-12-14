@@ -84,18 +84,24 @@ class SubprocessToolProvider:
             raise ToolUnavailableError(
                 f"tool capability {name!r} executable not found: {self.spec.command[0]}"
             )
+        timeout = self.spec.timeout_seconds
+        ctx = trace.current()
+        if ctx is not None and ctx.budget_state is not None:
+            timeout = ctx.budget_state.process_timeout(timeout)
         try:
             completed = run_process(
                 self.spec.command,
                 stdin=payload,
-                timeout_seconds=self.spec.timeout_seconds,
+                timeout_seconds=timeout,
                 max_output_bytes=self._MAX_STDOUT_BYTES,
                 stderr_tail_bytes=self._MAX_DIAGNOSTIC_BYTES,
             )
         except ProcessTimeoutError as exc:
             _report_diagnostic(name, _diagnostic(exc.stderr_tail))
+            if ctx is not None and ctx.budget_state is not None:
+                ctx.budget_state.check_wall()
             raise ToolExecutionError(
-                f"tool capability {name!r} timed out after {self.spec.timeout_seconds:g}s"
+                f"tool capability {name!r} timed out after {timeout:g}s"
             ) from exc
         except ProcessOutputLimitError as exc:
             _report_diagnostic(name, _diagnostic(exc.stderr_tail))
@@ -107,18 +113,18 @@ class SubprocessToolProvider:
             detail = _diagnostic(completed.stderr_tail)
             _report_diagnostic(name, detail)
             raise ToolExecutionError(f"tool capability {name!r} exited {completed.returncode}")
-        try:
-            text = completed.stdout.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ToolExecutionError(
-                f"tool capability {name!r} stdout was not valid UTF-8"
-            ) from exc
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise ToolExecutionError(
-                f"tool capability {name!r} stdout was not exactly one JSON value: {exc}"
-            ) from exc
+        return _decode_tool_result(name, completed.stdout)
+
+
+def _decode_tool_result(name: str, stdout: bytes) -> Any:
+    try:
+        return json.loads(stdout.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise ToolExecutionError(f"tool capability {name!r} stdout was not valid UTF-8") from exc
+    except json.JSONDecodeError as exc:
+        raise ToolExecutionError(
+            f"tool capability {name!r} stdout was not exactly one JSON value: {exc}"
+        ) from exc
 
 
 def _diagnostic(data: bytes) -> str:
@@ -255,13 +261,7 @@ class ToolRegistry:
         record = self._start_record(capability, _normalized_tool_kwargs(name, kwargs))
         started = time.time()
         try:
-            if not provider.available(name):
-                raise ToolUnavailableError(f"tool capability {name!r} is unavailable")
-            result = _normalize_standard_tool_result(
-                name,
-                kwargs,
-                provider.invoke(name, **kwargs),
-            )
+            result = _invoke_provider(provider, name, kwargs)
         except Exception as exc:
             _finish_record(record, started, error=f"{type(exc).__name__}: {exc}")
             raise
@@ -285,6 +285,27 @@ class ToolRegistry:
         )
         ctx.record_stack[-1].tool_calls.append(record)
         return record
+
+
+def _invoke_provider(provider: CapabilityProvider, name: str, kwargs: dict[str, Any]) -> Any:
+    ctx = trace.current()
+    budget = ctx.budget_state if ctx is not None else None
+    if budget is not None:
+        budget.check_wall()
+    try:
+        if not provider.available(name):
+            raise ToolUnavailableError(f"tool capability {name!r} is unavailable")
+        if budget is not None:
+            budget.check_wall()
+        result = _normalize_standard_tool_result(name, kwargs, provider.invoke(name, **kwargs))
+    except Exception:
+        # A late provider failure must not let a caller recover from an expired budget.
+        if budget is not None:
+            budget.check_wall()
+        raise
+    if budget is not None:
+        budget.check_wall()
+    return result
 
 
 def _normalize_standard_tool_result(  # noqa: C901 - normalizes paths for Grep and Glob results

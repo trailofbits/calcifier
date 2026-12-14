@@ -46,8 +46,13 @@ SKILL.md + resources + configured roles
    pass, provenance checks, and the whole-recipe dry run before `artifact.py`
    writes them atomically. Compilation never grants trust.
 
-The dry run always attempts the whole candidate. Exceptions and timeout end it;
-the host does not deliberately stop it early. Its outcomes are:
+The loader sets `__file__` to the intended destination before executing the
+staged bytes. Module code, graph inspection, and child calls therefore agree
+on where the recipe lives. Tracebacks still point to the staged
+source, even if an older recipe occupies the destination.
+
+The dry run attempts the whole candidate until it completes, raises an
+exception, or times out. The result describes how much ran.
 
 | Outcome | Meaning |
 | ------- | ------- |
@@ -77,15 +82,21 @@ and Python API use these defaults; source-only compilation has no baseline. Each
 gets at most the remaining shared time. [Usage](usage.md#compilation) describes
 the overrides; the limits apply to `calcify`, `update`, and each graph node.
 
+`compiler_activity.py` uses the deadline's clock to measure the whole selection,
+including resource discovery, baseline preparation, generation, validation, and
+any baseline recovery. Each stage can collect events without restarting the timer.
 `repair.py` passes one frozen `SourceCompileContext` through generation and
-validation. A separate mutable call counter enforces its budget; observer events
-do not control retries. `PreparedArtifact` carries the selected outcome and
-dry-run result directly, so a retained baseline cannot inherit a rejected
-candidate's passing dry run.
+validation. A separate call counter enforces its budget independently of
+progress events. `PreparedArtifact` carries the selected outcome and dry-run
+result. The compiler trace keeps draft results in `events` and reserves its
+top-level `dry_run` field for the selected recipe.
 
-A validated replacement records `compiled`; a failed optimization retains the
-baseline and records `baseline_retained`. `--require-compiled` preserves that
-fallback but exits nonzero. If one graph node falls back, the whole graph is
+A validated replacement records `compiled`. When optimization fails or is
+disabled, the compiler runs the whole baseline with the same stub agents,
+synthesized inputs, and dry-run limits. A deterministic failure stops publication.
+The selected baseline records its own dry-run result and the outcome
+`baseline_retained`. With `--require-compiled`, the CLI preserves the fallback
+and exits nonzero. If one graph node falls back, the whole graph is
 published as baselines. Neither compilation nor baseline recovery establishes
 instruction fidelity, speed, or answer quality; those need live acceptance.
 
@@ -128,7 +139,12 @@ The dry run executes trusted Python on the host; it is not a sandbox.
 | `graph.py`, `graph_build.py`, `update.py` | Graph inspection/builds and drift diffs. |
 
 `update` stages its candidate and dry run outside the destination and prints a
-diff. `build-graph` checks dependency edges and publishes a closed catalog.
+diff. `build-graph` checks the optimized graph's dependency edges. It writes
+the recipes and catalog in staging, then renames the directory to publish them.
+It reports suitability notes and dry-run coverage gaps for the final selection
+of recipes, including any baselines that replaced optimized candidates.
+A failed catalog write leaves the staging tree available for diagnosis and the
+destination free for another build.
 Child calls and trust are detailed in [composition](recipes.md#composition).
 
 ## Runtime
@@ -143,8 +159,28 @@ context holding registries, permissions, output roots,
 budget state, and trace records. Steps push frames with their return annotations;
 agents use those annotations for strict parsing. Parent and child recipes share
 the top-level budget. `parallel()` copies the context into isolated workers,
-shares accounting, and merges records in input order. A plain executor does
-not propagate the context.
+shares accounting, and merges records in input order. An interruption signals
+workers even if the executor has already started shutting down. Workers stop
+their subprocess groups and skip further launches in that run, including in
+child recipes. A plain executor does not propagate the context.
+
+Host commands recheck the shared wall budget after recording a pending side
+effect. The supervisor checks it again before launch and bounds each wait by
+the time left, so process startup and pipe setup count against the budget.
+The command's own timeout still applies when it is shorter.
+
+The CLI handles SIGTERM during provider preflight and execution. The acceptance
+runner also handles SIGTERM while supervising those commands. During launch,
+`subprocesses.py` defers interruption until it has registered cleanup for the
+new process and its streams.
+
+On POSIX, each supervised command runs in its own process group. A nested
+Calcifier holds a shared lock on its supervisor's temporary file while it owns
+another group. The environment carries the file's name through ordinary wrappers
+that close inherited descriptors. If the group still holds that lock after
+SIGTERM and the initial grace period, the supervisor allows one extra interval
+to finish cleanup before sending SIGKILL. An overlapping interruption preserves
+the original deadline. Windows uses Job Objects to stop the process tree.
 
 | Modules | Responsibility |
 | ------- | -------------- |

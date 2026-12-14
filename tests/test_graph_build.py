@@ -12,6 +12,7 @@ import pytest
 from calcifier import RecipeError
 from calcifier.artifact import PreparedArtifact
 from calcifier.catalog import load_skill_catalog
+from calcifier.dry_run import DryRunResult
 from calcifier.graph import inspect_graph
 from calcifier.graph_build import _read_spec, build_graph, build_order
 from calcifier.metadata import attach_metadata, split_metadata
@@ -76,6 +77,7 @@ def _compiler(
     expected_max_compiler_calls=None,
     expected_runtime_wall_seconds=10800,
     suitability_note=None,
+    dry_run=None,
 ):
     calls = []
 
@@ -105,22 +107,26 @@ def _compiler(
             output,
             attach_metadata(source, skill, recipe_path=output, subrecipes=skill_catalog),
             suitability_note=suitability_note,
+            dry_run=dry_run,
         )
 
     monkeypatch.setattr("calcifier.graph_build.prepare_artifact", prepare)
     return calls
 
 
-def test_build_reports_per_node_suitability_assessments(tmp_path, monkeypatch, caplog):
+def test_build_reports_per_node_suitability_and_coverage_gaps(tmp_path, monkeypatch, caplog):
     spec = _spec(tmp_path)
     note = "Most reasoning remains agent-owned; review extraction usefulness."
-    _compiler(monkeypatch, tmp_path, suitability_note=note)
+    gap = DryRunResult("unverified", error="input cannot be synthesized")
+    _compiler(monkeypatch, tmp_path, suitability_note=note, dry_run=gap)
 
     catalog = build_graph(spec, Registry())
 
     assert catalog.exists()
     assert f"worker: owner suitability review required (compiler assessment): {note}" in caplog.text
     assert f"entry: owner suitability review required (compiler assessment): {note}" in caplog.text
+    for name in ("worker", "entry"):
+        assert f"{name}: dry run: unverified (input cannot be synthesized)" in caplog.text
 
 
 def test_discarded_graph_candidate_does_not_emit_a_suitability_warning(
@@ -138,6 +144,7 @@ def test_discarded_graph_candidate_does_not_emit_a_suitability_warning(
             "from calcifier import recipe\n@recipe\ndef workflow() -> str:\n    return 'ok'\n",
             outcome="compiled" if compiled else "baseline_retained",
             suitability_note=note if compiled else None,
+            dry_run=DryRunResult("unverified", "draft" if compiled else "deliver", "missing input"),
         )
 
     monkeypatch.setattr("calcifier.graph_build.prepare_artifact", prepare)
@@ -147,6 +154,9 @@ def test_discarded_graph_candidate_does_not_emit_a_suitability_warning(
     assert "retained baseline workflows" in caplog.text
     assert "owner suitability review required" not in caplog.text
     assert note not in caplog.text
+    assert "unverified at draft" not in caplog.text
+    for name in ("worker", "entry"):
+        assert f"{name}: dry run: unverified at deliver (missing input)" in caplog.text
 
 
 def test_build_compiles_dependencies_and_publishes_a_pinned_catalog(tmp_path, monkeypatch):
@@ -206,6 +216,28 @@ def test_unresolved_build_keeps_staging_and_publishes_no_catalog(tmp_path, monke
     staged = list(tmp_path.glob(".calcifier-build-*/entry.py"))
     assert len(staged) == 1
     assert not list(tmp_path.glob(".calcifier-build-*/catalog.json"))
+
+
+def test_catalog_write_failure_keeps_staging_and_allows_retry(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    _compiler(monkeypatch, tmp_path)
+    write = Path.write_text
+
+    def fail_catalog(path, *args, **kwargs):
+        if path.name == "catalog.json":
+            raise OSError("catalog write failed")
+        return write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", fail_catalog)
+        with pytest.raises(OSError, match="catalog write failed"):
+            build_graph(spec, Registry())
+
+    assert not (tmp_path / "built").exists()
+    assert len(list(tmp_path.glob(".calcifier-build-*/entry.py"))) == 1
+    catalog = build_graph(spec, Registry())
+    assert catalog == tmp_path / "built" / "catalog.json"
+    assert set(load_skill_catalog(catalog)) == {"entry", "worker"}
 
 
 def test_build_forwards_explicit_resource_sources(tmp_path, monkeypatch):

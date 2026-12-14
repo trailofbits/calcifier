@@ -170,6 +170,12 @@ inheriting the host directory and environment. Stdout and stderr are each
 limited to 1 MiB. The last 4 KiB of stderr may appear interactively but is excluded
 from persisted trace errors.
 
+Subprocess tools get the shorter of `timeout_seconds` and the remaining recipe
+wall time. A local timeout raises `ToolExecutionError`. Exhausting the shared
+budget raises `BudgetExceeded`. Calcifier checks the deadline before and after
+calling an in-process provider. Such providers must bound their own blocking
+work because Calcifier cannot interrupt it.
+
 Declare mutating tools with `record_side_effect()` before calling them so
 dry-run policy can apply. Host `run_command()` executes directly and counts as
 Bash use during compilation; it needs no Bash provider unless the recipe also

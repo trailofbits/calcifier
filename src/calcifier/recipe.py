@@ -11,7 +11,6 @@ import inspect
 import itertools
 import json
 import logging
-import signal
 import sys
 import tempfile
 import threading
@@ -23,6 +22,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import (
+    TYPE_CHECKING,
     Any,
     NoReturn,
     Protocol,
@@ -49,6 +49,7 @@ from .registry import configured_registry
 from .run_result import ErrorLocation, RecipeRun, RunException
 from .runtime_conformance import runtime_conformance_errors
 from .skill_package import resolve_resource_source, resource_relative_path
+from .subprocesses import GracefulTermination, graceful_termination
 from .tools import (
     ToolConfigError,
     configured_tool_registry,
@@ -58,31 +59,10 @@ from .tools import (
 from .trace import DryRunMode
 from .trace_export import write_trace
 
+if TYPE_CHECKING:
+    from .graph import Graph
+
 logger = logging.getLogger(__name__)
-
-
-class _GracefulTermination(KeyboardInterrupt):
-    def __init__(self, signal_name: str) -> None:
-        super().__init__(signal_name)
-        self.signal_name = signal_name
-
-
-@contextlib.contextmanager
-def _graceful_termination():
-    """Turn catchable SIGTERM into an interruption that can flush trace state."""
-    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
-        yield
-        return
-    previous = signal.getsignal(signal.SIGTERM)
-
-    def terminate(signum: int, _frame: types.FrameType | None) -> NoReturn:
-        raise _GracefulTermination(signal.Signals(signum).name)
-
-    signal.signal(signal.SIGTERM, terminate)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
 
 
 class _NamedCallable[**P, R](Protocol):
@@ -91,6 +71,25 @@ class _NamedCallable[**P, R](Protocol):
     __code__: types.CodeType
 
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+
+@contextlib.contextmanager
+def _worker_pool(max_workers: int | None):
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        yield pool
+    except (KeyboardInterrupt, SystemExit):
+        # Each worker must stop and reap its own process group before we join it.
+        _trace.interrupt_run()
+        raise
+    finally:
+        try:
+            pool.shutdown()
+        except (KeyboardInterrupt, SystemExit):
+            # An ordinary worker failure can put us in shutdown before SIGTERM.
+            _trace.interrupt_run()
+            pool.shutdown(cancel_futures=True)
+            raise
 
 
 def _resolve_awaitable_sync(value: Any) -> Any:
@@ -110,7 +109,7 @@ def _resolve_awaitable_sync(value: Any) -> Any:
         return asyncio.run(value)
 
     worker_context = contextvars.copy_context()
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with _worker_pool(1) as pool:
         return pool.submit(worker_context.run, asyncio.run, value).result()
 
 
@@ -152,7 +151,7 @@ def parallel[T, R](  # noqa: C901 - worker isolation and serial completion lifec
         return context.run(run)
 
     try:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        with _worker_pool(max_workers) as pool:
             if on_result is None:
                 return list(pool.map(invoke, workers))
             remaining = iter(workers)
@@ -452,10 +451,18 @@ class Recipe:
     composed: bool = False
     source_bytes: bytes | None = None
     _tool_capabilities: tuple[str, ...] | None = None
+    _module_path: Path | None = None
 
     @property
     def _provider_capabilities(self) -> tuple[str, ...]:
         return self.capabilities if self._tool_capabilities is None else self._tool_capabilities
+
+    def _inspect_graph(self) -> Graph:
+        """Resolve dependencies from the same location the recipe sees as __file__."""
+        from .graph import inspect_graph
+
+        path = self._module_path or Path(self.fn.__code__.co_filename)
+        return inspect_graph(path, entry_bytes=self.source_bytes)
 
     def __call__(self, **inputs: Any) -> Any:
         return self.fn(**inputs)
@@ -523,14 +530,7 @@ class Recipe:
             return _failed_run(record, str(exc), trace_path, started)
         if effective_output_root is not None:
             record.output_directory = str(effective_output_root)
-        graph = None
-        if self.composed and not _child:
-            from .graph import inspect_graph
-
-            path = Path(self.fn.__code__.co_filename)
-            if _hooks is not None and _hooks.parent_recipe_path is not None:
-                path = _hooks.parent_recipe_path(path)
-            graph = inspect_graph(path, entry_bytes=self.source_bytes)
+        graph = self._inspect_graph() if self.composed and not _child else None
         if graph is not None:
             missing_roles = set(graph.agents) - set(registry.known() if registry else ())
             missing_tools = set(graph.provider_capabilities) - set(
@@ -577,7 +577,7 @@ class Recipe:
         )
         checkpoint = _checkpoint_writer(record, trace_path, started)
         with (
-            _graceful_termination(),
+            graceful_termination(),
             _verified_skill_root(self.skill_root, self.resources) as verified_root,
             _trace.active_run(
                 registry=registry,
@@ -623,7 +623,7 @@ class Recipe:
                         )
             except (KeyboardInterrupt, SystemExit) as exc:
                 interruption = (
-                    exc.signal_name if isinstance(exc, _GracefulTermination) else type(exc).__name__
+                    exc.signal_name if isinstance(exc, GracefulTermination) else type(exc).__name__
                 )
                 record.error = f"{interruption}: interrupted"
                 record.state = "interrupted"
@@ -672,9 +672,7 @@ class Recipe:
         registry = None
         preflight_recipe = self
         if self.composed:
-            from .graph import inspect_graph
-
-            graph = inspect_graph(Path(self.fn.__code__.co_filename), entry_bytes=self.source_bytes)
+            graph = self._inspect_graph()
             preflight_recipe = replace(
                 self,
                 agent_names=graph.agents,
@@ -1062,14 +1060,18 @@ def load_recipe(path: str | Path) -> Recipe:
     return load_recipe_snapshot(read_recipe_snapshot(path))
 
 
-def load_recipe_snapshot(snapshot: RecipeSnapshot) -> Recipe:
-    """Execute exactly the bytes held by ``snapshot`` and return its recipe."""
-    p = snapshot.path
+def load_recipe_snapshot(snapshot: RecipeSnapshot, *, module_path: Path | None = None) -> Recipe:
+    """Run the snapshot bytes with paths relative to the module's intended location.
+
+    During a dry run the source file stays in scratch for accurate tracebacks.
+    The loader never opens the destination to obtain the program.
+    """
+    p = snapshot.path if module_path is None else module_path
     # Loading temporarily installs the module in sys.modules; serialize that
     # short phase so independent call_recipe() workers cannot race.
     with _RECIPE_LOAD_LOCK:
         module_name = _loaded_recipe_module_name(p, snapshot.sha256)
-        namespace = _execute_snapshot(snapshot, module_name)
+        namespace = _execute_snapshot(snapshot, module_name, p)
 
     candidates = [v for v in namespace.values() if isinstance(v, Recipe)]
     if not candidates:
@@ -1084,6 +1086,7 @@ def load_recipe_snapshot(snapshot: RecipeSnapshot) -> Recipe:
             "recipes support exactly one entry point per file."
         )
     found = candidates[0]
+    found._module_path = p
     found.skill_root = _skill_root_from_namespace(namespace, p)
     found.recipe_hash = snapshot.sha256
     found.source_bytes = snapshot.data
@@ -1135,7 +1138,9 @@ def _require_runtime_conformance(
         )
 
 
-def _execute_snapshot(snapshot: RecipeSnapshot, module_name: str) -> dict[str, Any]:
+def _execute_snapshot(
+    snapshot: RecipeSnapshot, module_name: str, module_path: Path
+) -> dict[str, Any]:
     p = snapshot.path
     previous_module = sys.modules.get(module_name)
     try:
@@ -1145,7 +1150,7 @@ def _execute_snapshot(snapshot: RecipeSnapshot, module_name: str) -> dict[str, A
         namespace = module.__dict__
         namespace.update(
             {
-                "__file__": str(p),
+                "__file__": str(module_path),
                 "__cached__": None,
                 "__package__": "",
             }
