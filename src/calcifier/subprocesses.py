@@ -132,6 +132,26 @@ def run_process(
     )
 
 
+def run_logged_process(
+    argv: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    stdout: BinaryIO,
+    stderr: BinaryIO,
+    timeout_seconds: float,
+) -> int:
+    """Supervise a command while streaming both full logs directly to caller-owned files."""
+    process = _start_process(argv, stdin=None, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
+    try:
+        return process.wait(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        raise ProcessTimeoutError(f"process timed out after {timeout_seconds:g}s") from exc
+    finally:
+        # A CLI handling SIGTERM may itself be terminating a provider group.
+        _stop_process(process, grace_seconds=3 * _TERMINATION_GRACE_SECONDS)
+
+
 def _validate_process_args(
     argv: list[str] | tuple[str, ...],
     timeout_seconds: float,
@@ -154,17 +174,19 @@ def _start_process(
     stdin: bytes | None,
     cwd: str | Path | None,
     env: dict[str, str] | None,
+    stdout: int | BinaryIO = subprocess.PIPE,
+    stderr: int | BinaryIO = subprocess.PIPE,
 ) -> subprocess.Popen[bytes]:
     try:
         if os.name == "nt":
             from .windows_job import start_process
 
-            return start_process(argv, stdin=stdin, cwd=cwd, env=env)
+            return start_process(argv, stdin=stdin, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
         return subprocess.Popen(
             list(argv),
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=stdout,
+            stderr=stderr,
             cwd=cwd,
             env=env,
             start_new_session=True,
@@ -232,10 +254,8 @@ def _collect_process(
         # address the process group before joining pipe workers: a descendant
         # can outlive the group leader while retaining an inherited pipe.
         try:
-            _terminate_process_group(process)
+            _stop_process(process)
         finally:
-            with suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=_TERMINATION_GRACE_SECONDS)
             stop.set()
             if writer is not None:
                 writer.join(timeout=_TERMINATION_GRACE_SECONDS)
@@ -354,13 +374,23 @@ def _write_stdin(stream: BinaryIO | None, data: bytes, stop: threading.Event) ->
         stream.close()
 
 
-def _terminate_process_group(process: subprocess.Popen[bytes]) -> None:
+def _stop_process(process: subprocess.Popen[bytes], *, grace_seconds: float | None = None) -> None:
+    try:
+        _terminate_process_group(process, grace_seconds=grace_seconds)
+    finally:
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=_TERMINATION_GRACE_SECONDS)
+
+
+def _terminate_process_group(
+    process: subprocess.Popen[bytes], *, grace_seconds: float | None = None
+) -> None:
     if os.name == "nt":
         _terminate_windows_process(process)
         return
 
     _signal_process_group(process, signal.SIGTERM)
-    if _wait_for_process_group_exit(process, _TERMINATION_GRACE_SECONDS):
+    if _wait_for_process_group_exit(process, grace_seconds or _TERMINATION_GRACE_SECONDS):
         return
     _signal_process_group(process, signal.SIGKILL)
     _wait_for_process_group_exit(process, _TERMINATION_GRACE_SECONDS)

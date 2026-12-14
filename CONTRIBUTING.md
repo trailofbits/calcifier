@@ -127,6 +127,30 @@ commands expand to absolute paths. Checks receive `CALCIFIER_RESULT`,
 `CALCIFIER_WORKSPACE`, and `CALCIFIER_FIXTURE`. `--help` describes limits and
 offline fallback mode. Keep output outside fixtures and skill packages.
 
+For [#17](https://github.com/trailofbits/calcifier/issues/17), owners run fresh
+compilations in an isolated environment and leave historical recipes unchanged.
+Each trial requires `calcify` to exit successfully with outcome `compiled` within
+three compiler calls and 300 compiler seconds. The recipe must execute
+successfully and pass the fixture's independent check. At least seven eighths
+of all trials must pass. These acceptance limits leave compiler defaults unchanged.
+`--timeout` bounds each compile, lint, setup, and check command (default 120
+seconds). `exec_timeout_seconds` bounds execution (default 900 seconds).
+
+Read `SUMMARY.json` for totals and per-fixture counts. A failed compile or
+retained baseline stops the trial before setup. An over-budget compilation can
+still run so the owner can review the outcome. `budget_misses` includes trials
+that also failed setup, input binding, execution, or the independent check.
+`results.jsonl` records each trial. Lint and stub dry runs are diagnostic.
+
+Keep raw logs and bound inputs outside Git. `manifest.json`
+records the Calcifier revision and version, Python and platform, configured
+roles, limits, repetitions, and hashes of fixture definitions, skills, and
+resources. Unavailable versions are `null`. The runner skips version probes for
+custom command adapters. When reporting results, include a sanitized command,
+versions, per-fixture counts, independent check results, and any unverified
+steps. Review answer quality separately. Reduce failures to neutral regression
+cases and use [compiler replay](#compiler-replay) to test fixes offline.
+
 ## Pull requests
 
 - Keep each pull request focused and explain the user-visible behavior it
