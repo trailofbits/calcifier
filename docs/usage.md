@@ -75,7 +75,8 @@ A deterministic failure stops publication. An `unverified` result identifies
 work that still needs a real run. The published fallback has outcome
 `baseline_retained`. With `--require-compiled`, `calcify` preserves the fallback
 and exits nonzero. If any `build-graph` node falls back, all nodes are published
-as baselines. See [budgets and outcomes](architecture.md#budgets-and-outcomes).
+as baselines. The build reports unverified steps for each published node.
+See [budgets and outcomes](architecture.md#budgets-and-outcomes).
 
 The compiler can also report `suitability: owner review required` with an
 explanation when little meaningful executable work can be extracted. This is
@@ -94,9 +95,12 @@ to make it look executable. A single agent session can still be useful when
 Python independently gathers inputs and verifies required results. Agent-call
 counts alone do not establish value.
 
-`--compiler-trace PATH` saves attempt diagnostics and telemetry; `--verbose`
-prints progress to stderr. The CLI reports calls, usage, time, and the recipe's
-inputs, steps, and budget. Unreported usage is `null`, not zero.
+`--compiler-trace PATH` saves attempt diagnostics and telemetry. `--verbose`
+prints progress to stderr. The trace's `wall_seconds` covers compiler setup
+through final recipe selection. Its top-level `dry_run` reports the selected
+recipe's result, or `null` if compilation failed or was interrupted. The
+`events` array also includes discarded drafts. The CLI reports calls, usage,
+time, and the recipe's inputs, steps, and budget. Unreported usage is `null`.
 `--python-version` overrides the destination's minimum Python version, normally
 resolved from Ruff's `target-version` or the project's `requires-python`.
 

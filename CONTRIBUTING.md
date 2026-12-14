@@ -130,7 +130,9 @@ offline fallback mode. Keep output outside fixtures and skill packages.
 For [#17](https://github.com/trailofbits/calcifier/issues/17), owners run fresh
 compilations in an isolated environment and leave historical recipes unchanged.
 Each trial requires `calcify` to exit successfully with outcome `compiled` within
-three compiler calls and 300 compiler seconds. The recipe must execute
+three compiler calls and 300 compiler seconds. The compiler measures
+`wall_seconds` from setup through selection, including baseline preparation,
+validation, and any fallback. The recipe must execute
 successfully and pass the fixture's independent check. At least seven eighths
 of all trials must pass. These acceptance limits leave compiler defaults unchanged.
 `--timeout` bounds each compile, lint, setup, and check command (default 120
@@ -142,17 +144,32 @@ still run so the owner can review the outcome. `budget_misses` includes trials
 that also failed setup, input binding, execution, or the independent check.
 `results.jsonl` records each trial, including hashes of the staged skill and
 resources after the runner copies linked files and excludes generated files.
+The runner hashes the recipe as soon as compilation finishes. It rejects a
+changed recipe before execution and requires a completed trace with matching
+recipe and agent configuration hashes before running the independent check.
 If the runner cannot stage a skill or discover its resources, it records a
 compile failure for that trial and continues. A `null` resource inventory
 means discovery was incomplete. An empty object means it found no resources.
-Lint and stub dry runs are diagnostic.
+Lint and stub dry runs are diagnostic. The runner reads `dry_run` from the
+top level of the compiler trace. It records `not run` when no final result is
+available, even if a discarded draft passed. A trial's `failed_stage` names
+the first unsuccessful stage, or `budget` if all stages passed over budget.
+An accepted trial has `failed_stage: null`.
 
-Keep raw logs and bound inputs outside Git. `manifest.json`
-records the Calcifier revision and version, Python and platform, configured
-roles, limits, repetitions, and hashes of the fixture definitions it loaded.
+Keep raw logs and bound inputs outside Git. The runner uses one temporary copy
+of the agent configuration for compilation, input binding, and execution across
+all trials. It records the configuration fingerprint in each result and removes
+the temporary copy when the run ends. `manifest.json` records the Calcifier
+revision and version, Python and platform, configured roles, limits,
+repetitions, and hashes of the fixture definitions it loaded.
 After each fixture's first trial, the runner adds that trial's skill and
 resource hashes to the manifest. Compare `results.jsonl` rows for changes
-between repetitions. Unavailable versions are `null`. The runner skips version
+between repetitions.
+
+The manifest reports built-in provider versions on the runner's `PATH`.
+Each trial records `exec_provider_versions` in `results.jsonl` by probing
+the configured built-ins from the workspace after setup, with the same
+`PATH` as execution. Unavailable versions are `null`. The runner skips version
 probes for custom command adapters. When reporting results, include a sanitized command,
 versions, per-fixture counts, independent check results, and any unverified
 steps. Review answer quality separately. Reduce failures to neutral regression
