@@ -26,7 +26,6 @@ import re
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, get_args, get_origin, get_type_hints
@@ -43,7 +42,7 @@ from .outputs import (
     synthesize,
     validated_structured,
 )
-from .recipe import Recipe, RecipeError, RecipeRun, load_recipe
+from .recipe import Recipe, RecipeError, RecipeRun, load_recipe_snapshot, read_recipe_snapshot
 from .registry import Registry
 from .skill_package import ResourceEntry, discover_resources
 from .subprocesses import ProcessError, run_process
@@ -215,16 +214,6 @@ def _skip_dependency_pin(parent_path: Path, child_path: Path, child_hash: str) -
     del parent_path, child_path, child_hash
 
 
-def _parent_at_destination(candidate: Path, recipe_path: Path) -> Callable[[Path], Path]:
-    """Resolve the candidate's children from where the recipe will live, not the staging copy."""
-    staged = candidate.resolve()
-
-    def resolve(path: Path) -> Path:
-        return recipe_path if path.resolve() == staged else path
-
-    return resolve
-
-
 def _run(
     candidate: Path,
     skill_path: Path,
@@ -233,10 +222,7 @@ def _run(
     *,
     agent_capabilities: dict[str, tuple[str, ...] | None] | None = None,
 ) -> DryRunResult:
-    hooks = RunHooks(
-        parent_recipe_path=_parent_at_destination(candidate, recipe_path),
-        verify_dependency=_skip_dependency_pin,
-    )
+    hooks = RunHooks(verify_dependency=_skip_dependency_pin)
     # A relative output_root resolves at load time; load and run in the same workspace.
     # The previous directory comes back before cleanup, which Windows requires.
     with (
@@ -250,6 +236,7 @@ def _run(
             workspace,
             hooks,
             resource_entries,
+            recipe_path=recipe_path,
             agent_capabilities=agent_capabilities,
         )
         placeholders = {str(workspace.resolve()): "<workspace>", str(workspace): "<workspace>"}
@@ -264,18 +251,14 @@ def _run_in_workspace(
     hooks: RunHooks,
     resource_entries: tuple[ResourceEntry, ...] | None,
     *,
+    recipe_path: Path | None = None,
     agent_capabilities: dict[str, tuple[str, ...] | None] | None = None,
 ) -> DryRunResult:
     try:
-        recipe = load_recipe(candidate)
+        snapshot = read_recipe_snapshot(candidate)
+        recipe = load_recipe_snapshot(snapshot, module_path=recipe_path)
     except (RecipeError, SyntaxError) as exc:
         return DryRunResult("failed", None, f"{type(exc).__name__}: {exc}")
-    # Baseline catalog references are relative to the eventual module. Keep the
-    # code filename in scratch so traceback lines still refer to the staged bytes.
-    if hooks.parent_recipe_path is not None and inspect.isfunction(recipe.fn):
-        namespace = recipe.fn.__globals__
-        if namespace.get("_CALCIFIER_COMPILATION") == "baseline_retained":
-            namespace["__file__"] = str(hooks.parent_recipe_path(candidate))
     with tempfile.TemporaryDirectory(prefix="calcifier-dry-run-input-") as directory:
         input_root = Path(directory).resolve() / "input"
         _prepare_workspace(recipe, skill_path, workspace, resource_entries, input_root=input_root)
@@ -489,12 +472,7 @@ def _execute(
 ) -> RecipeRun:
     roles, capabilities = recipe.agent_names, recipe.capabilities
     if recipe.composed:
-        from .graph import inspect_graph
-
-        path = Path(recipe.fn.__code__.co_filename)
-        if hooks.parent_recipe_path is not None:
-            path = hooks.parent_recipe_path(path)
-        graph = inspect_graph(path, entry_bytes=recipe.source_bytes)
+        graph = recipe._inspect_graph()
         roles, capabilities = graph.agents, graph.capabilities
     registry = _StubRegistry(agent_capabilities)
     for role in roles:

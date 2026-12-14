@@ -123,14 +123,11 @@ def _require_context() -> _trace.RunContext:
 
 def _parent_recipe_path(parent_trust: str | Path | None, caller: Any) -> Path:
     if parent_trust is not None:
-        path = _path_from_trust_or_recipe(Path(parent_trust))
-    else:
-        filename = caller.f_globals.get("__file__") if caller is not None else None
-        if not isinstance(filename, str):
-            raise SubrecipeError("parent trust record could not be inferred")
-        path = Path(filename)
-    ctx = _trace.current()
-    return ctx.hooks.parent_recipe_path(path) if ctx and ctx.hooks.parent_recipe_path else path
+        return _path_from_trust_or_recipe(Path(parent_trust))
+    filename = caller.f_globals.get("__file__") if caller is not None else None
+    if not isinstance(filename, str):
+        raise SubrecipeError("parent trust record could not be inferred")
+    return Path(filename)
 
 
 def _path_from_trust_or_recipe(path: Path) -> Path:

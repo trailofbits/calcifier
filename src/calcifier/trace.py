@@ -37,7 +37,6 @@ class DryRunMode(Enum):
 class RunHooks:
     """Scoped runtime substitutions used by isolated candidate execution."""
 
-    parent_recipe_path: Callable[[Path], Path] | None = None
     verify_dependency: Callable[[Path, Path, str], None] | None = None
     scratch_output_root: Path | None = None
     command_gap: Callable[[list[str], str | Path, str], bool] | None = None
