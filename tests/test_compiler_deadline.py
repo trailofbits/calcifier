@@ -161,8 +161,11 @@ def test_expiry_keeps_baseline_without_late_publication(
     assert is_baseline(artifact.source)
     assert artifact.source == checked[0]
     assert artifact.outcome == activity.outcome == "baseline_retained"
-    assert activity.dry_run is None
-    assert repair_module.render_dry_run(activity) == "dry run: not run"
+    assert activity.dry_run is not None and activity.dry_run == artifact.dry_run
+    assert activity.dry_run.status == "unverified" and activity.dry_run.step == "deliver"
+    assert repair_module.render_dry_run(activity).startswith("dry run: unverified")
+    runs = [event["status"] for event in activity.events if event["phase"] == "dry_run"]
+    assert runs == (["unverified"] if expires_after == "setup" else ["passed", "unverified"])
     assert len(compiler.calls) == compiler_request_count(activity) == expected_calls
     assert "shared 900-second wall budget" in str(activity.events[-1]["detail"])
     assert not any(event["status"] == "replaced" for event in activity.events)

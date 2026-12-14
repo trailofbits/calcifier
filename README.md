@@ -50,8 +50,9 @@ compile a skill, review the generated recipe, and run it.
 
 Compilation starts with a runnable baseline that gives one agent session the
 intact skill and its resources. It then tries to move repeatable work into
-Python. If that fails, it retains and labels the baseline; use
-`--require-compiled` when you need compilation failure to exit nonzero.
+Python. If that fails, Calcifier dry-runs the baseline with stub agents before
+publishing it as `baseline_retained`. Use `--require-compiled` when you need
+compilation failure to exit nonzero.
 
 The Claude Code plugin provides compilation, execution, debugging, and update
 skills:

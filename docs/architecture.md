@@ -83,9 +83,12 @@ do not control retries. `PreparedArtifact` carries the selected outcome and
 dry-run result directly, so a retained baseline cannot inherit a rejected
 candidate's passing dry run.
 
-A validated replacement records `compiled`; a failed optimization retains the
-baseline and records `baseline_retained`. `--require-compiled` preserves that
-fallback but exits nonzero. If one graph node falls back, the whole graph is
+A validated replacement records `compiled`. When optimization fails or is
+disabled, the compiler runs the whole baseline with the same stub agents,
+synthesized inputs, and dry-run limits. A deterministic failure stops publication.
+The selected baseline records its own dry-run result and the outcome
+`baseline_retained`. With `--require-compiled`, the CLI preserves the fallback
+and exits nonzero. If one graph node falls back, the whole graph is
 published as baselines. Neither compilation nor baseline recovery establishes
 instruction fidelity, speed, or answer quality; those need live acceptance.
 
@@ -128,7 +131,10 @@ The dry run executes trusted Python on the host; it is not a sandbox.
 | `graph.py`, `graph_build.py`, `update.py` | Graph inspection/builds and drift diffs. |
 
 `update` stages its candidate and dry run outside the destination and prints a
-diff. `build-graph` checks dependency edges and publishes a closed catalog.
+diff. `build-graph` checks the optimized graph's dependency edges. It writes
+the recipes and catalog in staging, then renames the directory to publish them.
+A failed catalog write leaves the staging tree available for diagnosis and the
+destination free for another build.
 Child calls and trust are detailed in [composition](recipes.md#composition).
 
 ## Runtime
