@@ -407,8 +407,8 @@ def _require_dry_run_success(
         agent_capabilities=agent_capabilities,
     )
     review_gap = review_command_gaps and outcome.command_gap
+    _record_dry_run(outcome)
     if outcome.status != "failed" and not review_gap:
-        _record_dry_run(outcome)
         return outcome
     diagnostic = Diagnostic(
         code="command_gap" if review_gap else "dry_run",

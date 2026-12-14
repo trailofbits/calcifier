@@ -223,10 +223,10 @@ def build_graph(
         logger.warning("Graph compilation retained baseline workflows: %s", baseline_nodes)
     else:
         _check_built_graph(spec, staging)
+    catalog = _write_catalog(spec, staging)
     staging.rename(destination)
-    catalog = _write_catalog(spec, destination)
     _report_assessments(assessments)
-    return catalog
+    return destination / catalog.name
 
 
 def _report_assessments(assessments: dict[str, str | None]) -> None:

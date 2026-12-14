@@ -70,10 +70,12 @@ before a model call. Runtime authorization uses `@recipe(capabilities=...)`.
 `--timeout` takes precedence over `--agent-timeout ROLE=SECONDS`; neither extends
 the shared deadline. Runtime workers have separate timeouts and a recipe budget.
 
-A failed optimization retains a runnable baseline with outcome
-`baseline_retained`; `--require-compiled` makes `calcify` exit nonzero while
-preserving that fallback. If any `build-graph` node falls back, all nodes are
-published as baselines. See [budgets and outcomes](architecture.md#budgets-and-outcomes).
+If optimization fails, Calcifier dry-runs the baseline with stub agents.
+A deterministic failure stops publication. An `unverified` result identifies
+work that still needs a real run. The published fallback has outcome
+`baseline_retained`. With `--require-compiled`, `calcify` preserves the fallback
+and exits nonzero. If any `build-graph` node falls back, all nodes are published
+as baselines. See [budgets and outcomes](architecture.md#budgets-and-outcomes).
 
 The compiler can also report `suitability: owner review required` with an
 explanation when little meaningful executable work can be extracted. This is

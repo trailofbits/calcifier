@@ -208,6 +208,28 @@ def test_unresolved_build_keeps_staging_and_publishes_no_catalog(tmp_path, monke
     assert not list(tmp_path.glob(".calcifier-build-*/catalog.json"))
 
 
+def test_catalog_write_failure_keeps_staging_and_allows_retry(tmp_path, monkeypatch):
+    spec = _spec(tmp_path)
+    _compiler(monkeypatch, tmp_path)
+    write = Path.write_text
+
+    def fail_catalog(path, *args, **kwargs):
+        if path.name == "catalog.json":
+            raise OSError("catalog write failed")
+        return write(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "write_text", fail_catalog)
+        with pytest.raises(OSError, match="catalog write failed"):
+            build_graph(spec, Registry())
+
+    assert not (tmp_path / "built").exists()
+    assert len(list(tmp_path.glob(".calcifier-build-*/entry.py"))) == 1
+    catalog = build_graph(spec, Registry())
+    assert catalog == tmp_path / "built" / "catalog.json"
+    assert set(load_skill_catalog(catalog)) == {"entry", "worker"}
+
+
 def test_build_forwards_explicit_resource_sources(tmp_path, monkeypatch):
     spec = _spec(tmp_path)
     payload = json.loads(spec.read_text())

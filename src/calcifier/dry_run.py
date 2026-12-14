@@ -270,6 +270,12 @@ def _run_in_workspace(
         recipe = load_recipe(candidate)
     except (RecipeError, SyntaxError) as exc:
         return DryRunResult("failed", None, f"{type(exc).__name__}: {exc}")
+    # Baseline catalog references are relative to the eventual module. Keep the
+    # code filename in scratch so traceback lines still refer to the staged bytes.
+    if hooks.parent_recipe_path is not None and inspect.isfunction(recipe.fn):
+        namespace = recipe.fn.__globals__
+        if namespace.get("_CALCIFIER_COMPILATION") == "baseline_retained":
+            namespace["__file__"] = str(hooks.parent_recipe_path(candidate))
     with tempfile.TemporaryDirectory(prefix="calcifier-dry-run-input-") as directory:
         input_root = Path(directory).resolve() / "input"
         _prepare_workspace(recipe, skill_path, workspace, resource_entries, input_root=input_root)
