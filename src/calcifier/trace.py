@@ -197,6 +197,7 @@ class RunContext:
     output_writes: OutputWrites = field(default_factory=OutputWrites)
     resource_root: Path | None = None
     budget_state: BudgetState | None = None
+    interrupted: threading.Event = field(default_factory=threading.Event, repr=False)
     checkpoint: Callable[[str, RunContext], None] | None = None
     parallel_worker: bool = False
     parallel_lane: str | None = None
@@ -326,6 +327,7 @@ def active_run(
     parallel_worker: bool = False,
     parallel_lane: str | None = None,
 ):
+    parent = current()
     ctx = RunContext(
         registry=registry,
         tool_registry=tool_registry,
@@ -339,6 +341,7 @@ def active_run(
         output_writes=output_writes if output_writes is not None else OutputWrites(),
         resource_root=resource_root,
         budget_state=budget_state,
+        interrupted=parent.interrupted if parent is not None else threading.Event(),
         checkpoint=checkpoint,
         parallel_worker=parallel_worker,
         parallel_lane=parallel_lane,

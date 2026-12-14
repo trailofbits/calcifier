@@ -93,6 +93,20 @@ class _NamedCallable[**P, R](Protocol):
     def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
 
 
+@contextlib.contextmanager
+def _worker_pool(max_workers: int | None):
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        try:
+            yield pool
+        except (KeyboardInterrupt, SystemExit):
+            # Signal workers before the executor waits for them to finish. Each
+            # worker owns its subprocess group and must reap it on its own thread.
+            ctx = _trace.current()
+            if ctx is not None:
+                ctx.interrupted.set()
+            raise
+
+
 def _resolve_awaitable_sync(value: Any) -> Any:
     """Resolve an awaitable while preserving the active runtime context.
 
@@ -110,7 +124,7 @@ def _resolve_awaitable_sync(value: Any) -> Any:
         return asyncio.run(value)
 
     worker_context = contextvars.copy_context()
-    with ThreadPoolExecutor(max_workers=1) as pool:
+    with _worker_pool(1) as pool:
         return pool.submit(worker_context.run, asyncio.run, value).result()
 
 
@@ -152,7 +166,7 @@ def parallel[T, R](  # noqa: C901 - worker isolation and serial completion lifec
         return context.run(run)
 
     try:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        with _worker_pool(max_workers) as pool:
             if on_result is None:
                 return list(pool.map(invoke, workers))
             remaining = iter(workers)

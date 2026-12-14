@@ -140,13 +140,20 @@ Read `SUMMARY.json` for totals and per-fixture counts. A failed compile or
 retained baseline stops the trial before setup. An over-budget compilation can
 still run so the owner can review the outcome. `budget_misses` includes trials
 that also failed setup, input binding, execution, or the independent check.
-`results.jsonl` records each trial. Lint and stub dry runs are diagnostic.
+`results.jsonl` records each trial, including hashes of the staged skill and
+resources after the runner copies linked files and excludes generated files.
+If the runner cannot stage a skill or discover its resources, it records a
+compile failure for that trial and continues. A `null` resource inventory
+means discovery was incomplete. An empty object means it found no resources.
+Lint and stub dry runs are diagnostic.
 
 Keep raw logs and bound inputs outside Git. `manifest.json`
 records the Calcifier revision and version, Python and platform, configured
-roles, limits, repetitions, and hashes of fixture definitions, skills, and
-resources. Unavailable versions are `null`. The runner skips version probes for
-custom command adapters. When reporting results, include a sanitized command,
+roles, limits, repetitions, and hashes of the fixture definitions it loaded.
+After each fixture's first trial, the runner adds that trial's skill and
+resource hashes to the manifest. Compare `results.jsonl` rows for changes
+between repetitions. Unavailable versions are `null`. The runner skips version
+probes for custom command adapters. When reporting results, include a sanitized command,
 versions, per-fixture counts, independent check results, and any unverified
 steps. Review answer quality separately. Reduce failures to neutral regression
 cases and use [compiler replay](#compiler-replay) to test fixes offline.

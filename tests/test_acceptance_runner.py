@@ -82,27 +82,55 @@ def test_logged_process_preserves_both_streams_beyond_diagnostic_limits(tmp_path
     assert (tmp_path / "check.stderr").read_bytes() == b"def" * 5000
 
 
+def _parallel_recipe(child: str) -> str:
+    command = [sys.executable, "-c", child]
+    return f"""\
+from calcifier import parallel, recipe, run_command, step
+
+@step
+def inspect(item: str) -> str:
+    return run_command({command!r} + [item], mutating=False, timeout_seconds=30).stdout
+
+@recipe(capabilities=("Bash",))
+def workflow() -> list[str]:
+    return parallel(inspect, ["example"])
+
+if __name__ == "__main__":
+    raise SystemExit(workflow.cli())
+"""
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM and process groups")
-@pytest.mark.parametrize("stage", ["setup", "calcify"])
+@pytest.mark.parametrize("stage", ["setup", "calcify", "parallel-dry-run"])
 def test_timeout_stops_descendants_including_separate_provider_group(tmp_path, monkeypatch, stage):
     ready = tmp_path / "ready"
-    stopped = tmp_path / "stopped"
+    signalled = tmp_path / "signalled"
     child = f"""\
+import os
 import signal
 import time
 from pathlib import Path
 
 def finish(*args):
-    Path({str(stopped)!r}).touch()
-    raise SystemExit()
+    Path({str(signalled)!r}).touch()
+    if {stage != "parallel-dry-run"}:
+        raise SystemExit()
 
 signal.signal(signal.SIGTERM, finish)
-Path({str(ready)!r}).touch()
+Path({str(ready)!r}).write_bytes(str(os.getpid()).encode())
 time.sleep(20)
 """
-    if stage == "calcify":
-        config = scripted_agents(tmp_path)
-        (tmp_path / "agents.py").write_text(child, encoding="utf-8", newline="\n")
+    if stage == "setup":
+        parent = "import subprocess, sys; subprocess.run([sys.executable, '-c', sys.argv[1]])"
+        argv = [sys.executable, "-c", parent, child]
+    else:
+        if stage == "calcify":
+            config = scripted_agents(tmp_path)
+            (tmp_path / "agents.py").write_text(child, encoding="utf-8", newline="\n")
+        else:
+            # This command ignores SIGTERM after recording it. Its worker must
+            # escalate and reap it before the compiler stops the dry run.
+            config = scripted_agents(tmp_path, sources=[_parallel_recipe(child)])
         skill = make_skill(tmp_path / "source")
         argv = [
             sys.executable,
@@ -115,9 +143,6 @@ time.sleep(20)
             "--compiler-trace",
             str(tmp_path / "trace.json"),
         ]
-    else:
-        parent = "import subprocess, sys; subprocess.run([sys.executable, '-c', sys.argv[1]])"
-        argv = [sys.executable, "-c", parent, child]
 
     start = subprocesses._start_process
 
@@ -130,9 +155,12 @@ time.sleep(20)
 
     monkeypatch.setattr(subprocesses, "_start_process", wait_for_child)
     assert not acceptance.run_command(argv, tmp_path, stage, 1)
-    assert ready.exists() and stopped.exists()
+    assert ready.exists() and signalled.exists()
+    if stage == "parallel-dry-run":
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(ready.read_bytes()), 0)
     assert b"timed out" in (tmp_path / f"{stage}.stderr").read_bytes()
-    if stage == "calcify":
+    if stage != "setup":
         assert json.loads((tmp_path / "trace.json").read_bytes())["outcome"] == "interrupted"
 
 
@@ -248,6 +276,7 @@ def test_live_case_reads_the_compiler_trace_and_recipe_inputs(tmp_path, monkeypa
         **{key: value for key, value in _ACCEPTED.items() if key not in {"exec_ok", "check_exit"}},
         "skill": str(skill),
         "skill_sha256": sha256(skill.read_bytes()).hexdigest(),
+        "resources": {},
         "recipe_sha256": sha256((tmp_path / "case" / "recipe.py").read_bytes()).hexdigest(),
         "inputs": ["target", "depth"],
     }
@@ -538,6 +567,7 @@ def test_fixture_runs_real_cli_binds_values_and_checks_return_and_emits(tmp_path
     pins = manifest["fixtures"]["count"]
     assert pins["skill_sha256"] == result["skill_sha256"] == sha256(skill_source).hexdigest()
     assert pins["resources"] == {"references/style.md": sha256(resource.read_bytes()).hexdigest()}
+    assert pins["resources"] == result["resources"]
     assert pins["fixture_sha256"] == sha256((fixture / "fixture.json").read_bytes()).hexdigest()
     summary = json.loads((tmp_path / "out" / "SUMMARY.json").read_bytes())
     assert summary["accepted"] == summary["total"] == 1
@@ -584,6 +614,59 @@ def test_fixture_stage_failures_are_rejected_and_skip_later_work(tmp_path, stage
         assert result["bound_inputs"] == {}
     summary = json.loads((tmp_path / "out" / "SUMMARY.json").read_bytes())
     assert summary["accepted"] == 0 and summary["failed_stage"][stage] == 1
+
+
+def test_invalid_skill_fails_only_its_own_trials(tmp_path):
+    make_fixture(tmp_path, "bad")
+    make_fixture(tmp_path, "good")
+    invalid = tmp_path / "sources/bad/SKILL.md"
+    invalid.write_bytes(b"# Invalid UTF-8\n\xff\n")
+
+    bad, good = run_fixtures(tmp_path, scripted_agents(tmp_path))
+
+    assert bad["failed_stage"] == "compile" and not bad["accepted"]
+    assert bad["dry_run"] == "not run" and bad["recipe_sha256"] is None
+    assert bad["skill_sha256"] == sha256(invalid.read_bytes()).hexdigest()
+    assert bad["resources"] is None and "utf-8" in str(bad["error"])
+    assert good["accepted"], good
+    output = tmp_path / "out"
+    assert [json.loads(row) for row in (output / "results.jsonl").read_bytes().splitlines()] == [
+        bad,
+        good,
+    ]
+    summary = json.loads((output / "SUMMARY.json").read_bytes())
+    assert summary["total"] == 2 and summary["accepted"] == summary["failed_stage"]["compile"] == 1
+    pins = json.loads((output / "manifest.json").read_bytes())["fixtures"]
+    assert pins["bad"]["resources"] is None and pins["good"]["resources"] == {}
+
+
+def test_each_trial_hashes_the_materialized_package(tmp_path, monkeypatch):
+    make_fixture(tmp_path)
+    shared = tmp_path / "shared.md"
+    reference = tmp_path / "sources/count/references/style.md"
+    reference.parent.mkdir()
+    shared.write_bytes(b"first\r\n")
+    try:
+        reference.symlink_to(shared)
+    except OSError as error:
+        pytest.skip(f"test filesystem cannot create symlinks: {error}")
+    stage = acceptance.stage_package
+
+    def stage_and_change_source(skill, directory):
+        staged = stage(skill, directory)
+        shared.write_bytes(b"second\n")
+        return staged
+
+    monkeypatch.setattr(acceptance, "stage_package", stage_and_change_source)
+    rows = run_fixtures(tmp_path, scripted_agents(tmp_path), repeat=2)
+    for index, (row, data) in enumerate(zip(rows, (b"first\r\n", b"second\n"), strict=True), 1):
+        case = tmp_path / "out" / f"sample-{index:04d}"
+        assert row["accepted"], row
+        digest = sha256(data).hexdigest()
+        assert row["resources"] == {"references/style.md": digest}
+        assert digest.encode() in (case / "recipe.py").read_bytes()
+    pins = json.loads((tmp_path / "out/manifest.json").read_bytes())["fixtures"]["count"]
+    assert pins["resources"] == rows[0]["resources"]
 
 
 def test_repeat_freshly_compiles_sorted_fixtures_and_binds_changed_names(tmp_path, capsys):
@@ -738,6 +821,9 @@ def test_unverified_dry_run_still_requires_a_passing_real_execution(tmp_path):
 
 def test_manifest_records_builtin_versions_without_probing_command_adapters(tmp_path, monkeypatch):
     fixture = acceptance.load_fixture(make_fixture(tmp_path))
+    definition = fixture.directory / "fixture.json"
+    original = definition.read_bytes()
+    definition.write_bytes(original + b"\n")
     config = scripted_agents(tmp_path)
     data = json.loads(config.read_bytes())
     data["agents"]["worker"]["target"] = {"builtin": "codex"}
@@ -752,6 +838,7 @@ def test_manifest_records_builtin_versions_without_probing_command_adapters(tmp_
 
     monkeypatch.setattr(acceptance, "run_process", probe)
     manifest = acceptance._run_manifest([fixture], config, 30, 2)
+    assert manifest["fixtures"]["count"]["fixture_sha256"] == sha256(original).hexdigest()
     assert probes == [["codex", "--version"], ["git", "rev-parse", "HEAD"]]
     assert manifest["revision"] is None and manifest["repeat"] == 2
     assert manifest["roles"]["worker"]["version"] == "version 1.2.3"

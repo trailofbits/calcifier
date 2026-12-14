@@ -4,8 +4,9 @@
 
 ### Added
 
-- Live acceptance runs record versions, limits, and input hashes in
-  `manifest.json` for owners comparing fresh compilations.
+- Live acceptance runs record versions, limits, and the first trial's input
+  hashes for each fixture in `manifest.json`. Each row in `results.jsonl`
+  includes hashes of the staged skill and resources for that trial.
 
 ### Fixed
 
@@ -16,8 +17,9 @@
 - Graph builds write the catalog in staging so a write failure leaves the
   destination free for a retry.
 - The acceptance runner rejects failed compiler commands even when the trace
-  reports success. It stops subprocess trees on timeout, retains both logs,
-  and reports budget misses alongside outcome failures for each fixture (#17).
+  reports success. It stops parallel commands on timeout, retains both logs,
+  and reports budget misses alongside outcome failures for each fixture.
+  A staging or resource discovery error fails only the affected trial (#17).
 - Computed assignment targets taint their mutated container without tainting
   selector inputs or built-ins. Helper mutations retain model-derived taint
   when their containers return to the caller (#22).
