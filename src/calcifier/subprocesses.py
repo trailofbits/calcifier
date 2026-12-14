@@ -5,14 +5,17 @@ from __future__ import annotations
 import os
 import select
 import signal
+import stat
 import subprocess
+import tempfile
 import threading
 import time
-from collections.abc import Callable
-from contextlib import suppress
+import types
+from collections.abc import Callable, Generator
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, NoReturn
 
 from . import trace
 from .clock import SuspendAwareTimer
@@ -21,12 +24,63 @@ from .validation import is_positive_number
 
 MAX_TIMEOUT_SECONDS = 86_400.0
 _TERMINATION_GRACE_SECONDS = 2.0
+_SUPERVISION_LOCK = "_CALCIFIER_SUPERVISION_LOCK"
 # Pipe workers wake on readiness/EOF via poll(2) where available; the timeout
 # only bounds how long a worker waits before rechecking ``stop`` (a descendant
 # can keep an inherited pipe open after the leader exits). Windows pipes are not
 # pollable, so workers there sleep between non-blocking attempts instead.
 _PIPE_POLL_MILLISECONDS = 50
 _PIPE_SLEEP_SECONDS = 0.01
+
+
+class GracefulTermination(KeyboardInterrupt):
+    def __init__(self, signal_name: str) -> None:
+        super().__init__(signal_name)
+        self.signal_name = signal_name
+
+
+def _terminate(signum: int, _frame: types.FrameType | None) -> NoReturn:
+    raise GracefulTermination(signal.Signals(signum).name)
+
+
+@contextmanager
+def graceful_termination():
+    """Turn catchable SIGTERM into an interruption that can flush trace state."""
+    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
+        yield
+        return
+    previous = signal.signal(signal.SIGTERM, _terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+@contextmanager
+def _defer_launch_interrupts():
+    """Postpone raising until cleanup owns the process, without masking signals in the child."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    pending = None
+
+    def remember(signum: int, _frame: types.FrameType | None) -> None:
+        nonlocal pending
+        pending = signum
+
+    try:
+        with ExitStack() as handlers:
+            for sig, handler in (
+                (signal.SIGINT, signal.default_int_handler),
+                (signal.SIGTERM, _terminate),
+            ):
+                if signal.getsignal(sig) is handler:
+                    handlers.callback(signal.signal, sig, handler)
+                    signal.signal(sig, remember)
+            yield
+    finally:
+        if pending is not None:
+            signal.raise_signal(pending)
 
 
 class ProcessError(CalcifierError, RuntimeError):
@@ -108,6 +162,14 @@ def _interrupted() -> bool:
     return ctx is not None and ctx.interrupted.is_set()
 
 
+def _wait_timeout(local_seconds: float) -> float:
+    """Charge launch and pipe setup to the run's clock, preserving local timeouts."""
+    ctx = trace.current()
+    if ctx is None or ctx.budget_state is None:
+        return local_seconds
+    return min(local_seconds, ctx.budget_state.remaining_wall_seconds())
+
+
 def run_process(
     argv: list[str] | tuple[str, ...],
     *,
@@ -126,17 +188,59 @@ def run_process(
     Consumer failures terminate and reap the same process group as other failures.
     """
     _validate_process_args(argv, timeout_seconds, max_output_bytes, stderr_tail_bytes)
-    if _interrupted():
-        raise KeyboardInterrupt
-    process = _start_process(argv, stdin=stdin, cwd=cwd, env=env)
-    return _collect_process(
-        process,
+    stdout_capture = _Capture(
+        limit=max_output_bytes,
+        tail=stdout_consumer is not None,
+        retain=stderr_tail_bytes if stdout_consumer is not None else None,
+        consumer=stdout_consumer,
+    )
+    stderr_capture = _Capture(limit=max_output_bytes, tail=True, retain=stderr_tail_bytes)
+    stop = threading.Event()
+    workers: list[threading.Thread] = []
+    with _supervised_process(
         argv,
         stdin=stdin,
-        timeout_seconds=timeout_seconds,
-        max_output_bytes=max_output_bytes,
-        stderr_tail_bytes=stderr_tail_bytes,
-        stdout_consumer=stdout_consumer,
+        cwd=cwd,
+        env=env,
+        after_stop=lambda child: _stop_capture(child, workers, stop),
+    ) as process:
+        readers = [
+            threading.Thread(target=_read_stream, args=(stream, capture, stop), daemon=True)
+            for stream, capture in (
+                (process.stdout, stdout_capture),
+                (process.stderr, stderr_capture),
+            )
+        ]
+        workers.extend(readers)
+        if stdin is not None:
+            workers.append(
+                threading.Thread(
+                    target=_write_stdin, args=(process.stdin, stdin, stop), daemon=True
+                )
+            )
+        for worker in workers:
+            worker.start()
+        failure = _wait_bounded(
+            process,
+            stdout_capture,
+            stderr_capture,
+            readers,
+            timeout_seconds=timeout_seconds,
+            max_output_bytes=max_output_bytes,
+        )
+    if failure is None and stdout_capture.failure is not None:
+        failure = stdout_capture.failure
+    if failure is None and (stdout_capture.exceeded.is_set() or stderr_capture.exceeded.is_set()):
+        failure = _output_limit_error(stdout_capture, stderr_capture, max_output_bytes)
+    if failure is not None:
+        failure.stdout = bytes(stdout_capture.data)
+        failure.stderr_tail = bytes(stderr_capture.data)
+        raise failure
+    return ProcessResult(
+        argv=tuple(argv),
+        returncode=process.returncode,
+        stdout=bytes(stdout_capture.data),
+        stderr_tail=bytes(stderr_capture.data),
     )
 
 
@@ -150,14 +254,13 @@ def run_logged_process(
     timeout_seconds: float,
 ) -> int:
     """Supervise a command while streaming both full logs directly to caller-owned files."""
-    process = _start_process(argv, stdin=None, cwd=cwd, env=env, stdout=stdout, stderr=stderr)
-    try:
-        return process.wait(timeout=timeout_seconds)
-    except subprocess.TimeoutExpired as exc:
-        raise ProcessTimeoutError(f"process timed out after {timeout_seconds:g}s") from exc
-    finally:
-        # A CLI handling SIGTERM may itself be terminating a provider group.
-        _stop_process(process, grace_seconds=3 * _TERMINATION_GRACE_SECONDS)
+    with _supervised_process(
+        argv, stdin=None, cwd=cwd, env=env, stdout=stdout, stderr=stderr
+    ) as process:
+        try:
+            return process.wait(timeout=_wait_timeout(timeout_seconds))
+        except subprocess.TimeoutExpired as exc:
+            raise ProcessTimeoutError(f"process timed out after {timeout_seconds:g}s") from exc
 
 
 def _validate_process_args(
@@ -176,6 +279,52 @@ def _validate_process_args(
         raise ValueError("process limits must be positive")
 
 
+@contextmanager
+def _supervised_process(
+    argv: list[str] | tuple[str, ...],
+    *,
+    stdin: bytes | None,
+    cwd: str | Path | None,
+    env: dict[str, str] | None,
+    stdout: int | BinaryIO = subprocess.PIPE,
+    stderr: int | BinaryIO = subprocess.PIPE,
+    after_stop: Callable[[subprocess.Popen[bytes]], None] | None = None,
+) -> Generator[subprocess.Popen[bytes]]:
+    """Own the child group from launch through cleanup, regardless of output mode."""
+    if _interrupted():
+        raise KeyboardInterrupt
+    with ExitStack() as stack:
+        lock = None
+        if os.name != "nt":
+            _register_nested_group(stack)
+            try:
+                marker = stack.enter_context(tempfile.NamedTemporaryFile(prefix="calcifier-group-"))
+            except OSError as exc:
+                raise ProcessStartError(f"could not set up process supervision: {exc}") from exc
+            lock = marker.fileno()
+            env = dict(os.environ if env is None else env)
+            env[_SUPERVISION_LOCK] = marker.name
+        try:
+            with _defer_launch_interrupts():
+                process = _start_process(
+                    argv,
+                    stdin=stdin,
+                    cwd=cwd,
+                    env=env,
+                    stdout=stdout,
+                    stderr=stderr,
+                )
+                # Stop descendants before joining readers. They may hold a pipe
+                # open even after the group leader exits.
+                if after_stop is not None:
+                    stack.callback(after_stop, process)
+                stack.callback(_stop_process, process, lock=lock)
+            yield process
+        except (KeyboardInterrupt, SystemExit):
+            trace.interrupt_run()
+            raise
+
+
 def _start_process(
     argv: list[str] | tuple[str, ...],
     *,
@@ -185,6 +334,10 @@ def _start_process(
     stdout: int | BinaryIO = subprocess.PIPE,
     stderr: int | BinaryIO = subprocess.PIPE,
 ) -> subprocess.Popen[bytes]:
+    # Process supervision itself may have taken the last of the recipe budget.
+    ctx = trace.current()
+    if ctx is not None and ctx.budget_state is not None:
+        ctx.budget_state.check_wall()
     try:
         if os.name == "nt":
             from .windows_job import start_process
@@ -203,88 +356,19 @@ def _start_process(
         raise ProcessStartError(f"could not start {argv[0]!r}: {exc}") from exc
 
 
-def _collect_process(
+def _stop_capture(
     process: subprocess.Popen[bytes],
-    argv: list[str] | tuple[str, ...],
-    *,
-    stdin: bytes | None,
-    timeout_seconds: float,
-    max_output_bytes: int,
-    stderr_tail_bytes: int,
-    stdout_consumer: Callable[[bytes], None] | None = None,
-) -> ProcessResult:
-    stdout_capture = _Capture(
-        limit=max_output_bytes,
-        tail=stdout_consumer is not None,
-        retain=stderr_tail_bytes if stdout_consumer is not None else None,
-        consumer=stdout_consumer,
-    )
-    stderr_capture = _Capture(
-        limit=max_output_bytes,
-        tail=True,
-        retain=stderr_tail_bytes,
-    )
-    stop = threading.Event()
-    readers = [
-        threading.Thread(
-            target=_read_stream,
-            args=(process.stdout, stdout_capture, stop),
-            daemon=True,
-        ),
-        threading.Thread(
-            target=_read_stream,
-            args=(process.stderr, stderr_capture, stop),
-            daemon=True,
-        ),
-    ]
-    for reader in readers:
-        reader.start()
-    writer = None
-    if stdin is not None:
-        writer = threading.Thread(
-            target=_write_stdin,
-            args=(process.stdin, stdin, stop),
-            daemon=True,
-        )
-        writer.start()
-
-    try:
-        failure = _wait_bounded(
-            process,
-            stdout_capture,
-            stderr_capture,
-            readers,
-            timeout_seconds=timeout_seconds,
-            max_output_bytes=max_output_bytes,
-        )
-    finally:
-        # This also handles BaseException (notably KeyboardInterrupt). Always
-        # address the process group before joining pipe workers: a descendant
-        # can outlive the group leader while retaining an inherited pipe.
-        try:
-            # Escalate before the supervisor's own grace period expires.
-            grace = _TERMINATION_GRACE_SECONDS / 2 if _interrupted() else None
-            _stop_process(process, grace_seconds=grace)
-        finally:
-            stop.set()
-            if writer is not None:
-                writer.join(timeout=_TERMINATION_GRACE_SECONDS)
-            for reader in readers:
-                reader.join(timeout=_TERMINATION_GRACE_SECONDS)
-    if failure is None and stdout_capture.failure is not None:
-        failure = stdout_capture.failure
-    if failure is None and (stdout_capture.exceeded.is_set() or stderr_capture.exceeded.is_set()):
-        failure = _output_limit_error(stdout_capture, stderr_capture, max_output_bytes)
-    if failure is not None:
-        failure.stdout = bytes(stdout_capture.data)
-        failure.stderr_tail = bytes(stderr_capture.data)
-        raise failure
-    return ProcessResult(
-        argv=tuple(argv),
-        returncode=process.returncode,
-        stdout=bytes(stdout_capture.data),
-        stderr_tail=bytes(stderr_capture.data),
-    )
+    workers: list[threading.Thread],
+    stop: threading.Event,
+) -> None:
+    stop.set()
+    for worker in workers:
+        if worker.ident is not None:
+            worker.join(timeout=_TERMINATION_GRACE_SECONDS)
+    # A worker that never started could not close its stream.
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
 
 
 def _wait_bounded(
@@ -307,7 +391,7 @@ def _wait_bounded(
         process_done = process.poll() is not None
         if process_done and all(not reader.is_alive() for reader in readers):
             return None
-        remaining = timeout_seconds - timer.elapsed()
+        remaining = _wait_timeout(timeout_seconds - timer.elapsed())
         if remaining <= 0:
             return ProcessTimeoutError(f"process timed out after {timeout_seconds:g}s")
         # Pipe EOF usually signals exit first and wakes a reader immediately;
@@ -386,29 +470,75 @@ def _write_stdin(stream: BinaryIO | None, data: bytes, stop: threading.Event) ->
         stream.close()
 
 
-def _stop_process(process: subprocess.Popen[bytes], *, grace_seconds: float | None = None) -> None:
+def _stop_process(process: subprocess.Popen[bytes], *, lock: int | None) -> None:
     try:
-        _terminate_process_group(process, grace_seconds=grace_seconds)
+        _terminate_process_group(process, lock=lock)
     finally:
         with suppress(subprocess.TimeoutExpired):
             process.wait(timeout=_TERMINATION_GRACE_SECONDS)
 
 
-def _terminate_process_group(
-    process: subprocess.Popen[bytes], *, grace_seconds: float | None = None
-) -> None:
+def _register_nested_group(stack: ExitStack) -> None:
+    """Hold a shared lock while this process owns a group, including through cleanup.
+
+    An ordinary launcher can close inherited descriptors before invoking Calcifier.
+    Passing the lock's name lets each nested supervisor open its own descriptor.
+    """
+    import fcntl
+
+    path = os.environ.get(_SUPERVISION_LOCK)
+    if path:
+        with suppress(OSError):
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            stack.callback(os.close, fd)
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
+def _has_nested_groups(lock: int | None) -> bool:
+    """A shared lock means at least one nested supervisor is still active."""
+    if lock is None:
+        return False
+    import fcntl
+
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    fcntl.flock(lock, fcntl.LOCK_UN)
+    return False
+
+
+def _terminate_process_group(process: subprocess.Popen[bytes], *, lock: int | None = None) -> None:
     if os.name == "nt":
         _terminate_windows_process(process)
         return
 
-    _signal_process_group(process, signal.SIGTERM)
-    if _wait_for_process_group_exit(process, grace_seconds or _TERMINATION_GRACE_SECONDS):
-        return
-    _signal_process_group(process, signal.SIGKILL)
-    _wait_for_process_group_exit(process, _TERMINATION_GRACE_SECONDS)
-    if process.poll() is None:
-        with suppress(OSError):
-            process.kill()
+    exited = False
+    try:
+        _signal_process_group(process, signal.SIGTERM)
+        timer = SuspendAwareTimer.start()
+        try:
+            exited = _wait_for_process_group_exit(process, _TERMINATION_GRACE_SECONDS)
+        finally:
+            # Preserve the original deadline across an overlapping interruption.
+            if not exited:
+                remaining = _TERMINATION_GRACE_SECONDS - timer.elapsed()
+                if remaining > 0:
+                    exited = _wait_for_process_group_exit(process, remaining)
+            # Only an active child supervisor needs time to finish escalation
+            # and reap its groups. Allow one extra interval regardless of depth.
+            if not exited and _has_nested_groups(lock):
+                exited = _wait_for_process_group_exit(process, _TERMINATION_GRACE_SECONDS)
+    finally:
+        if not exited:
+            _signal_process_group(process, signal.SIGKILL)
+            _wait_for_process_group_exit(process, _TERMINATION_GRACE_SECONDS)
+            if process.poll() is None:
+                with suppress(OSError):
+                    process.kill()
 
 
 def _terminate_windows_process(process: subprocess.Popen[bytes]) -> None:

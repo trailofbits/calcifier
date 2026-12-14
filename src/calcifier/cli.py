@@ -31,7 +31,6 @@ from .metadata import parse_metadata_namespace, split_metadata
 from .recipe import (
     RecipeError,
     RecipeSnapshot,
-    _graceful_termination,
     coerce_cli_inputs,
     load_recipe_snapshot,
     read_recipe_snapshot,
@@ -39,7 +38,7 @@ from .recipe import (
 from .registry import Registry, configured_registry
 from .side_effects import DryRunMode
 from .source_quality import PYTHON_VERSION_CHOICES
-from .subprocesses import ProcessError, ProcessResult, run_process
+from .subprocesses import ProcessError, ProcessResult, graceful_termination, run_process
 from .tools import (
     ToolConfigError,
     ToolRegistry,
@@ -407,7 +406,6 @@ def _require_runtime_roles(registry: Registry, compiler: str) -> None:
         )
 
 
-@_graceful_termination()
 def _cmd_calcify(args: argparse.Namespace) -> int:
     # Compiler modules load only for compiler commands; `exec`/`run` stay lean.
     from .calcify import (
@@ -775,7 +773,9 @@ def main(argv: list[str] | None = None) -> int:
         ErrorFamily.VERIFICATION: 1,
     }
     try:
-        return handler(args)
+        # Preflight probes also launch process groups, before a recipe is active.
+        with graceful_termination():
+            return handler(args)
     except _CliExitError as exc:
         return exit_codes[exc.family]
     except CalcifierError as exc:

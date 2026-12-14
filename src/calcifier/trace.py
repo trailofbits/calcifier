@@ -212,6 +212,13 @@ def current() -> RunContext | None:
     return _CURRENT.get()
 
 
+def interrupt_run() -> None:
+    """Notify the current recipe, its workers and any child recipes."""
+    ctx = current()
+    if ctx is not None:
+        ctx.interrupted.set()
+
+
 def current_frame() -> StepFrame | None:
     ctx = _CURRENT.get()
     return ctx.frames[-1] if ctx and ctx.frames else None

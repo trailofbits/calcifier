@@ -11,7 +11,6 @@ import inspect
 import itertools
 import json
 import logging
-import signal
 import sys
 import tempfile
 import threading
@@ -50,6 +49,7 @@ from .registry import configured_registry
 from .run_result import ErrorLocation, RecipeRun, RunException
 from .runtime_conformance import runtime_conformance_errors
 from .skill_package import resolve_resource_source, resource_relative_path
+from .subprocesses import GracefulTermination, graceful_termination
 from .tools import (
     ToolConfigError,
     configured_tool_registry,
@@ -65,30 +65,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-class _GracefulTermination(KeyboardInterrupt):
-    def __init__(self, signal_name: str) -> None:
-        super().__init__(signal_name)
-        self.signal_name = signal_name
-
-
-@contextlib.contextmanager
-def _graceful_termination():
-    """Turn catchable SIGTERM into an interruption that can flush trace state."""
-    if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGTERM"):
-        yield
-        return
-    previous = signal.getsignal(signal.SIGTERM)
-
-    def terminate(signum: int, _frame: types.FrameType | None) -> NoReturn:
-        raise _GracefulTermination(signal.Signals(signum).name)
-
-    signal.signal(signal.SIGTERM, terminate)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
 class _NamedCallable[**P, R](Protocol):
     __name__: str
     __qualname__: str
@@ -99,15 +75,20 @@ class _NamedCallable[**P, R](Protocol):
 
 @contextlib.contextmanager
 def _worker_pool(max_workers: int | None):
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    try:
+        yield pool
+    except (KeyboardInterrupt, SystemExit):
+        # Each worker must stop and reap its own process group before we join it.
+        _trace.interrupt_run()
+        raise
+    finally:
         try:
-            yield pool
+            pool.shutdown()
         except (KeyboardInterrupt, SystemExit):
-            # Signal workers before the executor waits for them to finish. Each
-            # worker owns its subprocess group and must reap it on its own thread.
-            ctx = _trace.current()
-            if ctx is not None:
-                ctx.interrupted.set()
+            # An ordinary worker failure can put us in shutdown before SIGTERM.
+            _trace.interrupt_run()
+            pool.shutdown(cancel_futures=True)
             raise
 
 
@@ -596,7 +577,7 @@ class Recipe:
         )
         checkpoint = _checkpoint_writer(record, trace_path, started)
         with (
-            _graceful_termination(),
+            graceful_termination(),
             _verified_skill_root(self.skill_root, self.resources) as verified_root,
             _trace.active_run(
                 registry=registry,
@@ -642,7 +623,7 @@ class Recipe:
                         )
             except (KeyboardInterrupt, SystemExit) as exc:
                 interruption = (
-                    exc.signal_name if isinstance(exc, _GracefulTermination) else type(exc).__name__
+                    exc.signal_name if isinstance(exc, GracefulTermination) else type(exc).__name__
                 )
                 record.error = f"{interruption}: interrupted"
                 record.state = "interrupted"
