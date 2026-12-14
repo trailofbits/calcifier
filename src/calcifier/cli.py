@@ -419,6 +419,7 @@ def _cmd_calcify(args: argparse.Namespace) -> int:
         render_summary,
         write_compiler_trace,
     )
+    from .compiler_activity import record_compiler_error
 
     if not args.skill.is_file():
         print(f"error: {args.skill} is not a file", file=sys.stderr)
@@ -451,10 +452,10 @@ def _cmd_calcify(args: argparse.Namespace) -> int:
             activity=activity,
             python_version=args.python_version,
         )
-    except (CalcifyError, AgentError, RecipeError, OSError) as exc:
-        if activity.outcome != "failed":
-            activity.outcome = "failed"
-            activity.record_event("compiler", "failed", detail=str(exc))
+    except (KeyboardInterrupt, CalcifyError, AgentError, RecipeError, OSError) as exc:
+        record_compiler_error(activity, exc)
+        if isinstance(exc, KeyboardInterrupt):
+            raise
         print(f"calcify failed: {exc}", file=sys.stderr)
         print(render_compiler_activity(activity), file=sys.stderr)
         raise _CliExitError(ErrorFamily.COMPILATION) from exc

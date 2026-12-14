@@ -19,6 +19,7 @@ from .agent_events import (
 )
 from .compiler_activity import (
     CompilerDeadline,
+    capture_compilation,
     check_compiler_deadline,
     compiler_timeout,
     record_compiler_start,
@@ -107,7 +108,8 @@ def calcify_source(
         source_path=source_path,
         python_version=python_version,
     )
-    return compile_source(context).source
+    with capture_compilation(context.activity):
+        return compile_source(context).source
 
 
 @dataclass
@@ -174,65 +176,48 @@ def compile_source(context: SourceCompileContext) -> CompiledSource:
     compiler_activity.reasoning_effort = context.provider.reasoning_effort
     record_compiler_start(compiler_activity, deadline)
     try:
-        with capture_agent_activity(context.activity):
-            try:
-                with tempfile.TemporaryDirectory(prefix="calcifier-compiler-") as compiler_dir:
-                    manifest = context.resource_manifest
-                    if context.skill_path is not None:
-                        manifest = (
-                            stage_compiler_resources(
-                                Path(compiler_dir),
-                                context.skill_path,
-                                context.skill_text,
-                                context.resource_entries,
-                            )
-                            or "(none)"
-                        )
-                    filesystem = FilesystemContract.build(compiler_dir, (compiler_dir,))
-                    prompt = build_prompt(
+        with (
+            capture_agent_activity(context.activity),
+            tempfile.TemporaryDirectory(prefix="calcifier-compiler-") as compiler_dir,
+        ):
+            manifest = context.resource_manifest
+            if context.skill_path is not None:
+                manifest = (
+                    stage_compiler_resources(
+                        Path(compiler_dir),
+                        context.skill_path,
                         context.skill_text,
-                        manifest,
-                        context.agent_roles,
-                        skill_catalog=context.catalog,
-                        catalog_base=context.catalog_base,
-                        python_version=context.python_version,
-                        line_length=(
-                            None
-                            if context.source_path is None
-                            else resolve_line_length(context.source_path)
-                        ),
-                        wall_seconds=context.runtime_wall_seconds,
-                        instruction_delivery=context.skill_path is not None,
-                        agent_capabilities=context.agent_capabilities,
+                        context.resource_entries,
                     )
-                    if context.interface_requirements:
-                        prompt += (
-                            "\n\nGraph interface requirements:\n" + context.interface_requirements
-                        )
-                    source = _generate_source(context, prompt=prompt, filesystem=filesystem)
-                    check_compiler_deadline(deadline)
-                    context.activity.suitability_note = source.suitability_note
-                    context.activity.outcome = "source_accepted"
-                    context.activity.record_event(
-                        "compiler", "accepted", detail=source.suitability_note
-                    )
-                    return source
-            except AgentError as exc:
-                raise CalcifyError(
-                    f"agent invocation failed: {exc}", activity=context.activity
-                ) from exc
-    except CalcifyError as exc:
-        # Keep the error's type, source and draft; only attach the telemetry.
-        exc.activity = compiler_activity
-        compiler_activity.outcome = "failed"
-        compiler_activity.record_event("compiler", "failed", detail=str(exc))
-        raise
-    except KeyboardInterrupt:
-        # The capture has unwound: the callback writes the terminal elapsed time
-        # and the usage known so far, without inventing usage for this attempt.
-        compiler_activity.outcome = "interrupted"
-        compiler_activity.record_event("compiler", "interrupted")
-        raise
+                    or "(none)"
+                )
+            filesystem = FilesystemContract.build(compiler_dir, (compiler_dir,))
+            prompt = build_prompt(
+                context.skill_text,
+                manifest,
+                context.agent_roles,
+                skill_catalog=context.catalog,
+                catalog_base=context.catalog_base,
+                python_version=context.python_version,
+                line_length=(
+                    None
+                    if context.source_path is None
+                    else resolve_line_length(context.source_path)
+                ),
+                wall_seconds=context.runtime_wall_seconds,
+                instruction_delivery=context.skill_path is not None,
+                agent_capabilities=context.agent_capabilities,
+            )
+            if context.interface_requirements:
+                prompt += "\n\nGraph interface requirements:\n" + context.interface_requirements
+            source = _generate_source(context, prompt=prompt, filesystem=filesystem)
+            check_compiler_deadline(deadline)
+            context.activity.suitability_note = source.suitability_note
+            context.activity.outcome = "source_accepted"
+            context.activity.record_event("compiler", "accepted", detail=source.suitability_note)
+            return source
+    except AgentError as exc:
+        raise CalcifyError(f"agent invocation failed: {exc}", activity=context.activity) from exc
 
 
 def _generate_source(
@@ -382,7 +367,6 @@ def _prepare_source_candidate(
                 review_command_gaps=review_command_gaps,
                 agent_capabilities=context.agent_capabilities,
             )
-            context.activity.dry_run = outcome
     except CalcifyError as exc:
         exc.source = source
         raise

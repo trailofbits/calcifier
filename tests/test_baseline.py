@@ -374,7 +374,7 @@ def test_input_drift_cannot_publish_a_prepared_baseline(tmp_path, monkeypatch, c
 
 @pytest.mark.parametrize("optimized_child", [False, True])
 def test_graph_and_catalog_fallbacks_preserve_child_sources_and_execute(
-    tmp_path, monkeypatch, optimized_child
+    tmp_path, monkeypatch, optimized_child, caplog
 ):
     from calcifier.catalog import load_skill_catalog
     from calcifier.graph_build import build_graph
@@ -420,6 +420,9 @@ def test_graph_and_catalog_fallbacks_preserve_child_sources_and_execute(
     catalog = load_skill_catalog(catalog_path)
     assert len(compiler.calls) == (4 if optimized_child else 3)
     for name in ("parent", "child", "grandchild"):
+        assert any(
+            msg.startswith(f"{name}: dry run: unverified at deliver") for msg in caplog.messages
+        )
         path = catalog_path.parent / f"{name}.py"
         assert is_baseline(path.read_text(encoding="utf-8"))
         assert lint_portable(path) == []
