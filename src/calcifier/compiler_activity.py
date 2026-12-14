@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from .agent_events import AgentActivity, AgentProvider
 from .clock import SuspendAwareTimer
 from .diagnostics import CalcifyError
+from .exceptions import CalcifierError
 from .validation import bounded_timeout
 
 logger = logging.getLogger(__name__)
@@ -38,6 +40,35 @@ class CompilerDeadline:
                 f"compilation exhausted the shared {self.seconds}-second wall budget"
             )
         return remaining
+
+
+@contextmanager
+def capture_compilation(activity: AgentActivity, deadline: CompilerDeadline | None = None):
+    """Time the complete selection and keep interrupted drafts out of the final result."""
+    activity.outcome = "in_progress"
+    activity.retained_reason = None
+    activity.dry_run = None
+    activity.suitability_note = None
+    try:
+        with activity.measure_time(deadline.timer if deadline else None):
+            yield
+    except (KeyboardInterrupt, CalcifierError, OSError) as exc:
+        record_compiler_error(activity, exc)
+        raise
+
+
+def record_compiler_error(activity: AgentActivity, error: BaseException) -> None:
+    """Close the trace once, including errors before selection or during publication."""
+    if isinstance(error, CalcifyError):
+        error.activity = activity
+    activity.dry_run = None
+    activity.suitability_note = None
+    activity.retained_reason = None
+    interrupted = isinstance(error, KeyboardInterrupt)
+    outcome = "interrupted" if interrupted else "failed"
+    if activity.outcome != outcome:
+        activity.outcome = outcome
+        activity.record_event("compiler", outcome, detail=None if interrupted else str(error))
 
 
 def check_compiler_deadline(deadline: CompilerDeadline | None) -> None:
@@ -97,6 +128,7 @@ def compiler_activity_payload(activity: AgentActivity) -> dict[str, object]:
     """Return structured compiler telemetry, including per-stage diagnostics."""
     return {
         "outcome": activity.outcome,
+        "dry_run": activity.dry_run.status if activity.dry_run is not None else None,
         "suitability_note": activity.suitability_note,
         "model_calls": compiler_request_count(activity),
         "max_model_calls": activity.max_model_calls,

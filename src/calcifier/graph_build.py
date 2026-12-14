@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .artifact import PreparedArtifact, prepare_artifact
+from .dry_run import DryRunResult
 from .exceptions import RecipeError
 from .graph import inspect_graph
 from .path_syntax import PathSyntax
@@ -170,7 +171,7 @@ def build_graph(
     built: dict[str, str] = {}
     timings = {}
     baseline_nodes: list[str] = []
-    assessments: dict[str, str | None] = {}
+    assessments: dict[str, tuple[str | None, DryRunResult | None]] = {}
 
     def compile_node(name: str, *, optimize: bool = True) -> PreparedArtifact:
         node = spec["nodes"][name]
@@ -192,7 +193,7 @@ def build_graph(
             resource_sources=node["resources"],
             optimize=optimize,
         )
-        assessments[name] = artifact.suitability_note
+        assessments[name] = artifact.suitability_note, artifact.dry_run
         return artifact
 
     for name in build_order(spec["nodes"]):
@@ -220,7 +221,7 @@ def build_graph(
                     compile_node(name, optimize=False).source, encoding="utf-8", newline="\n"
                 )
         # Baseline nodes delegate their children to the agent, so typed edges do not apply.
-        logger.warning("Graph compilation retained baseline workflows: %s", baseline_nodes)
+        logger.warning("Graph compilation retained baseline workflows: %s", list(built))
     else:
         _check_built_graph(spec, staging)
     catalog = _write_catalog(spec, staging)
@@ -229,8 +230,12 @@ def build_graph(
     return destination / catalog.name
 
 
-def _report_assessments(assessments: dict[str, str | None]) -> None:
-    for name, note in assessments.items():
+def _report_assessments(assessments: dict[str, tuple[str | None, DryRunResult | None]]) -> None:
+    for name, (note, dry_run) in assessments.items():
+        if dry_run is not None and dry_run.status == "unverified":
+            step = f" at {dry_run.step}" if dry_run.step else ""
+            reason = f" ({dry_run.error})" if dry_run.error else ""
+            logger.warning("%s: dry run: unverified%s%s", name, step, reason)
         if note:
             logger.warning(
                 "%s: owner suitability review required (compiler assessment): %s", name, note
