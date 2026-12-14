@@ -11,6 +11,8 @@ from typing import Any
 import pytest
 
 from calcifier import trace
+from calcifier.budget import Budget, BudgetExceeded, BudgetState
+from calcifier.subprocesses import ProcessTimeoutError
 from calcifier.tools import (
     Capability,
     SubprocessToolProvider,
@@ -231,6 +233,53 @@ def test_capability_redacts_result_when_marked():
         assert ctx is not None
         call = ctx.records[0].tool_calls[0]
     assert call.result == "<redacted>"
+
+
+@pytest.mark.parametrize("local, remaining, expired", [(1, 5, False), (5, 0.25, True)])
+def test_tool_timeout_respects_the_shared_deadline(monkeypatch, local, remaining, expired):
+    state = BudgetState(Budget(None, 10))
+    monkeypatch.setattr(state, "remaining_wall_seconds", lambda: remaining)
+    registry = ToolRegistry()
+    provider = SubprocessToolProvider(SubprocessToolSpec((sys.executable,), timeout_seconds=local))
+    registry.register(Capability("Measure", "subprocess"), provider)
+    observed = []
+
+    def timeout(command, *, timeout_seconds, **kwargs):
+        observed.append(timeout_seconds)
+        if expired:
+            monkeypatch.setattr(state, "remaining_wall_seconds", lambda: 0)
+        raise ProcessTimeoutError("timeout")
+
+    monkeypatch.setattr("calcifier.tools.run_process", timeout)
+    expected = BudgetExceeded if expired else ToolExecutionError
+    with trace.active_run(tool_registry=registry, budget_state=state) as ctx:
+        with trace.step_frame("measure", int, {}), pytest.raises(expected):
+            tool("Measure")
+        assert expected.__name__ in (ctx.records[0].tool_calls[0].error or "")
+    assert observed == [min(local, remaining)]
+
+
+@pytest.mark.parametrize("late", ["availability", "result", "failure"])
+def test_overdue_provider_cannot_return_a_result_or_start_another_call(monkeypatch, late):
+    state = BudgetState(Budget(None, 10))
+    provider = StubToolProvider()
+    invoke = provider.invoke
+
+    def slow(name, **kwargs):
+        monkeypatch.setattr(state, "remaining_wall_seconds", lambda: 0)
+        if late == "availability":
+            return True
+        result = invoke(name, **kwargs)
+        if late == "failure":
+            raise ToolExecutionError("provider failed")
+        return result
+
+    monkeypatch.setattr(provider, "available" if late == "availability" else "invoke", slow)
+    with trace.active_run(tool_registry=_registry(provider=provider), budget_state=state):
+        for _ in range(2):
+            with pytest.raises(BudgetExceeded):
+                tool("Read", path="example")
+    assert provider.seen == ([] if late == "availability" else [("Read", {"path": "example"})])
 
 
 def test_tool_unavailable_error_raised_on_unknown_name():
