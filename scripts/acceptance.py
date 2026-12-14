@@ -246,7 +246,17 @@ def _last_dry_run(events: object) -> str:
 def run_live_case(skill: Path, directory: Path, config: Path, timeout: int) -> dict[str, object]:
     """Compile one skill with the configured roles and collect what acceptance judges."""
     copied_skill = stage_package(skill, directory)
-    skill_sha256 = sha256_hex(copied_skill.read_bytes())
+    # Staging materializes links and excludes generated files. Hash what calcify sees.
+    inputs = {"skill": str(skill), "skill_sha256": sha256_hex(copied_skill.read_bytes())}
+    try:
+        resources = {entry.path: entry.sha256 for entry in discover_resources(copied_skill)}
+    except (OSError, ValueError) as error:
+        return {
+            **inputs,
+            "resources": None,
+            "compile_ok": False,
+            "error": f"could not discover staged resources: {error}",
+        }
     recipe, trace = directory / "recipe.py", directory / "compiler-trace.json"
     cli = [sys.executable, "-m", "calcifier.cli"]
     compile_ok = run_command(
@@ -266,8 +276,8 @@ def run_live_case(skill: Path, directory: Path, config: Path, timeout: int) -> d
     if compile_ok and recipe.is_file():
         linted = run_command([*cli, "lint", str(recipe), "--portable"], directory, "lint", timeout)
     return {
-        "skill": str(skill),
-        "skill_sha256": skill_sha256,
+        **inputs,
+        "resources": resources,
         "recipe_sha256": sha256_hex(recipe.read_bytes()) if recipe.is_file() else None,
         "compile_ok": compile_ok,
         "outcome": payload.get("outcome", "failed"),
@@ -303,6 +313,7 @@ def live_accepted(result: dict[str, object]) -> bool:
 @dataclass(frozen=True)
 class Fixture:
     directory: Path
+    fixture_sha256: str
     skill: Path
     request: str
     check: list[str]
@@ -320,7 +331,8 @@ def fixture_strings(value: object, name: str, *, command: bool = False) -> list[
 
 
 def load_fixture(directory: Path) -> Fixture:
-    payload = json.loads((directory / "fixture.json").read_bytes())
+    source = (directory / "fixture.json").read_bytes()
+    payload = json.loads(source)
     required = {"skill", "request", "check"}
     allowed = required | {"setup", "path_prepend", "exec_timeout_seconds"}
     if not isinstance(payload, dict) or required - payload.keys():
@@ -339,6 +351,7 @@ def load_fixture(directory: Path) -> Fixture:
         )
     return Fixture(
         directory=directory,
+        fixture_sha256=sha256_hex(source),
         skill=Path(skill).resolve(),
         request=request,
         check=fixture_strings(payload["check"], "check", command=True),
@@ -502,6 +515,11 @@ def run_fixture_case(
     result: dict[str, Any] = {
         "fixture": fixture.directory.name,
         "repeat": repeat,
+        "skill": str(fixture.skill),
+        "skill_sha256": None,
+        "resources": None,
+        "recipe_sha256": None,
+        "dry_run": "not run",
         "failed_stage": "compile",
         "bound_inputs": {},
         "exec_seconds": None,
@@ -517,7 +535,7 @@ def run_fixture_case(
         result.update(run_live_case(fixture.skill, case, config, timeout))
         result["budget_ok"] = _within_budget(result)
         if not result["compile_ok"]:
-            result["error"] = "calcify command failed (see calcify.stderr)"
+            result.setdefault("error", "calcify command failed (see calcify.stderr)")
         elif result["outcome"] == "compiled" and result["recipe_sha256"] is None:
             result["error"] = "calcify did not produce a recipe"
         elif result["outcome"] == "compiled" and result["budget_ok"] is None:
@@ -571,11 +589,9 @@ def _run_manifest(
         "repeat": repeat,
         "fixtures": {
             fixture.directory.name: {
-                "fixture_sha256": sha256_hex((fixture.directory / "fixture.json").read_bytes()),
-                "skill_sha256": sha256_hex(fixture.skill.read_bytes()),
-                "resources": {
-                    entry.path: entry.sha256 for entry in discover_resources(fixture.skill)
-                },
+                "fixture_sha256": fixture.fixture_sha256,
+                "skill_sha256": None,
+                "resources": None,
                 "exec_timeout_seconds": fixture.exec_timeout_seconds,
             }
             for fixture in fixtures
@@ -599,7 +615,13 @@ def run_live_acceptance(
         raise ValueError("output must be outside fixtures and source packages")
     output.mkdir(parents=True, exist_ok=False)
     manifest = _run_manifest(selected, config, timeout, repeat)
-    atomic_write(output / "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8"))
+
+    def save_manifest() -> None:
+        atomic_write(
+            output / "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        )
+
+    save_manifest()
     results = []
     with (output / "results.jsonl").open("w", encoding="utf-8") as log:
         for fixture in selected:
@@ -609,6 +631,11 @@ def run_live_acceptance(
                 log.write(json.dumps(result) + "\n")
                 log.flush()
                 results.append(result)
+                if iteration == 1:
+                    manifest["fixtures"][fixture.directory.name].update(
+                        skill_sha256=result["skill_sha256"], resources=result["resources"]
+                    )
+                    save_manifest()
                 verdict = "ACCEPTED" if result["accepted"] else "rejected"
                 print(
                     f"{verdict} {result['fixture']} repeat={iteration}: "

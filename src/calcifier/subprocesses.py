@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from . import trace
 from .clock import SuspendAwareTimer
 from .exceptions import CalcifierError
 from .validation import is_positive_number
@@ -102,6 +103,11 @@ class _Capture:
             self.data.extend(chunk[:remaining])
 
 
+def _interrupted() -> bool:
+    ctx = trace.current()
+    return ctx is not None and ctx.interrupted.is_set()
+
+
 def run_process(
     argv: list[str] | tuple[str, ...],
     *,
@@ -120,6 +126,8 @@ def run_process(
     Consumer failures terminate and reap the same process group as other failures.
     """
     _validate_process_args(argv, timeout_seconds, max_output_bytes, stderr_tail_bytes)
+    if _interrupted():
+        raise KeyboardInterrupt
     process = _start_process(argv, stdin=stdin, cwd=cwd, env=env)
     return _collect_process(
         process,
@@ -254,7 +262,9 @@ def _collect_process(
         # address the process group before joining pipe workers: a descendant
         # can outlive the group leader while retaining an inherited pipe.
         try:
-            _stop_process(process)
+            # Escalate before the supervisor's own grace period expires.
+            grace = _TERMINATION_GRACE_SECONDS / 2 if _interrupted() else None
+            _stop_process(process, grace_seconds=grace)
         finally:
             stop.set()
             if writer is not None:
@@ -288,6 +298,8 @@ def _wait_bounded(
 ) -> ProcessError | None:
     timer = SuspendAwareTimer.start()
     while True:
+        if _interrupted():
+            raise KeyboardInterrupt
         if stdout.failure is not None:
             return stdout.failure
         if stdout.exceeded.is_set() or stderr.exceeded.is_set():

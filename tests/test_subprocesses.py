@@ -12,7 +12,7 @@ from typing import cast
 
 import pytest
 
-from calcifier import subprocesses
+from calcifier import subprocesses, trace
 from calcifier.subprocesses import (
     MAX_TIMEOUT_SECONDS,
     ProcessOutputLimitError,
@@ -253,6 +253,23 @@ def test_run_process_drains_descendant_output_after_group_leader_exits():
     )
 
     assert result.stdout == b"late output\n"
+
+
+def test_interrupted_run_stops_new_processes_in_workers_and_children(monkeypatch):
+    def unexpected_start(*args, **kwargs):
+        pytest.fail("interrupted worker launched a command")
+
+    with monkeypatch.context() as patch, trace.active_run() as run:
+        patch.setattr(subprocesses, "_start_process", unexpected_start)
+        worker = trace.fork_run_context(run)
+        with trace.activate_context(worker), trace.active_run():
+            run.interrupted.set()
+            with pytest.raises(KeyboardInterrupt):
+                run_process(["unused"], timeout_seconds=1, max_output_bytes=100)
+
+    with trace.active_run():
+        result = run_process([sys.executable, "-V"], timeout_seconds=10, max_output_bytes=100)
+        assert result.returncode == 0
 
 
 def test_run_process_interrupt_terminates_process(monkeypatch):

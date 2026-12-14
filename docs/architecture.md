@@ -149,8 +149,10 @@ context holding registries, permissions, output roots,
 budget state, and trace records. Steps push frames with their return annotations;
 agents use those annotations for strict parsing. Parent and child recipes share
 the top-level budget. `parallel()` copies the context into isolated workers,
-shares accounting, and merges records in input order. A plain executor does
-not propagate the context.
+shares accounting, and merges records in input order. If the caller is
+interrupted, it signals workers before waiting for them. Workers stop their
+subprocess groups and skip further launches in that run, including in child
+recipes. A plain executor does not propagate the context.
 
 | Modules | Responsibility |
 | ------- | -------------- |
