@@ -547,9 +547,7 @@ def _run_recipe(args: argparse.Namespace, *, verbose: bool) -> int:  # noqa: C90
     except (ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         raise _CliExitError(ErrorFamily.SETUP) from exc
-    from .graph import inspect_graph
-
-    graph = inspect_graph(args.recipe, entry_bytes=snapshot.data) if recipe_obj.composed else None
+    graph = recipe_obj._inspect_graph() if recipe_obj.composed else None
     roles = graph.agents if graph else recipe_obj.agent_names
     capabilities = graph.capabilities if graph else recipe_obj.capabilities
     reg = _registry_for_args(args, roles)
