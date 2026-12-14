@@ -18,13 +18,10 @@ from .path_syntax import PathSyntax
 from .side_effects import record_side_effect
 from .subprocesses import ProcessError, ProcessStartError, ProcessTimeoutError, run_process
 from .trace import DryRunMode
-from .validation import bounded_timeout
 
 if TYPE_CHECKING:
     from pydantic import TypeAdapter
     from typing_extensions import TypeForm
-
-    from .budget import BudgetState
 
 
 @output_type(frozen=True)
@@ -295,20 +292,6 @@ def verify_artifact(
     return target
 
 
-def _check_wall(budget_state: BudgetState | None) -> None:
-    """Fail when the run's shared wall-clock deadline has passed."""
-    if budget_state is not None:
-        budget_state.check_wall()
-
-
-def _wall_timeout(budget_state: BudgetState | None, timeout_seconds: float) -> float:
-    """Clamp a command timeout to the time left before the shared wall deadline."""
-    _check_wall(budget_state)
-    if budget_state is None:
-        return timeout_seconds
-    return bounded_timeout(timeout_seconds, budget_state.remaining_wall_seconds())
-
-
 def run_command[T = CommandResult](  # noqa: C901 - effect lifecycle, simulation, and typed result validation
     argv: list[str],
     *,
@@ -335,7 +318,8 @@ def run_command[T = CommandResult](  # noqa: C901 - effect lifecycle, simulation
     if not cwd.is_dir():
         raise RecipeError(f"run_command() working directory does not exist: {cwd}")
     budget_state = ctx.budget_state if ctx is not None else None
-    timeout_seconds = _wall_timeout(budget_state, timeout_seconds)
+    if budget_state is not None:
+        timeout_seconds = budget_state.process_timeout(timeout_seconds)
     adapter = None if output is None else _adapter(output)
     effect = None
     if mutating:
@@ -363,7 +347,8 @@ def run_command[T = CommandResult](  # noqa: C901 - effect lifecycle, simulation
             effect.completed = False
             effect.error = type(exc).__name__
             _trace.checkpoint("side-effect-failed")
-        _check_wall(budget_state)
+        if budget_state is not None:
+            budget_state.check_wall()
         error = RecipeError(f"command failed to execute: {type(exc).__name__}: {exc}")
         if isinstance(exc, ProcessStartError):
             error.command_failure = "launch"
