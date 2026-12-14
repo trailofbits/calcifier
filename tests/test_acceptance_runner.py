@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import subprocess
 import sys
+import time
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
+from calcifier import __version__, subprocesses
 from scripts import acceptance
 
 
@@ -61,13 +63,77 @@ def test_command_preserves_nonzero_exit_and_logs(tmp_path):
     assert (tmp_path / "failed.stdout").read_text(encoding="utf-8").strip() == "diagnostic"
 
 
-def test_command_timeout_is_a_failure(tmp_path, monkeypatch):
-    def timeout(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
-
-    monkeypatch.setattr(acceptance.subprocess, "run", timeout)
-    assert not acceptance.run_command([sys.executable], tmp_path, "timeout", 1)
+def test_command_timeout_is_a_failure(tmp_path):
+    argv = [sys.executable, "-c", "import time; time.sleep(30)"]
+    assert not acceptance.run_command(argv, tmp_path, "timeout", 1)
     assert "timed out" in (tmp_path / "timeout.stderr").read_text(encoding="utf-8")
+
+
+def test_logged_process_preserves_both_streams_beyond_diagnostic_limits(tmp_path):
+    (tmp_path / "workspace").mkdir()
+    argv = [
+        sys.executable,
+        "-c",
+        "import sys; sys.stdout.buffer.write(b'abc'*5000); "
+        "sys.stderr.buffer.write(b'def'*5000); sys.exit(9)",
+    ]
+    assert acceptance.fixture_command(argv, tmp_path, "check", 10, dict(os.environ)) == 9
+    assert (tmp_path / "check.stdout").read_bytes() == b"abc" * 5000
+    assert (tmp_path / "check.stderr").read_bytes() == b"def" * 5000
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM and process groups")
+@pytest.mark.parametrize("stage", ["setup", "calcify"])
+def test_timeout_stops_descendants_including_separate_provider_group(tmp_path, monkeypatch, stage):
+    ready = tmp_path / "ready"
+    stopped = tmp_path / "stopped"
+    child = f"""\
+import signal
+import time
+from pathlib import Path
+
+def finish(*args):
+    Path({str(stopped)!r}).touch()
+    raise SystemExit()
+
+signal.signal(signal.SIGTERM, finish)
+Path({str(ready)!r}).touch()
+time.sleep(20)
+"""
+    if stage == "calcify":
+        config = scripted_agents(tmp_path)
+        (tmp_path / "agents.py").write_text(child, encoding="utf-8", newline="\n")
+        skill = make_skill(tmp_path / "source")
+        argv = [
+            sys.executable,
+            "-m",
+            "calcifier.cli",
+            "calcify",
+            str(skill),
+            "--agent-config",
+            str(config),
+            "--compiler-trace",
+            str(tmp_path / "trace.json"),
+        ]
+    else:
+        parent = "import subprocess, sys; subprocess.run([sys.executable, '-c', sys.argv[1]])"
+        argv = [sys.executable, "-c", parent, child]
+
+    start = subprocesses._start_process
+
+    def wait_for_child(*args, **kwargs):
+        process = start(*args, **kwargs)
+        deadline = time.monotonic() + 10
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return process
+
+    monkeypatch.setattr(subprocesses, "_start_process", wait_for_child)
+    assert not acceptance.run_command(argv, tmp_path, stage, 1)
+    assert ready.exists() and stopped.exists()
+    assert b"timed out" in (tmp_path / f"{stage}.stderr").read_bytes()
+    if stage == "calcify":
+        assert json.loads((tmp_path / "trace.json").read_bytes())["outcome"] == "interrupted"
 
 
 def test_copy_keeps_sibling_resources_and_materializes_links(tmp_path, monkeypatch):
@@ -119,6 +185,7 @@ def test_real_cli_counts_only_production_lint_and_execution(tmp_path):
 
 
 _ACCEPTED = {
+    "compile_ok": True,
     "outcome": "compiled",
     "model_calls": 2,
     "wall_seconds": 120.5,
@@ -135,6 +202,9 @@ _ACCEPTED = {
         ({}, True),
         ({"model_calls": 3, "wall_seconds": 300}, True),
         ({"outcome": "baseline_retained"}, False),
+        ({"compile_ok": False}, False),
+        ({"model_calls": True}, False),
+        ({"wall_seconds": -1}, False),
         ({"model_calls": 4}, False),
         ({"model_calls": None}, False),
         ({"wall_seconds": 300.01}, False),
@@ -177,8 +247,29 @@ def test_live_case_reads_the_compiler_trace_and_recipe_inputs(tmp_path, monkeypa
     assert result == {
         **{key: value for key, value in _ACCEPTED.items() if key not in {"exec_ok", "check_exit"}},
         "skill": str(skill),
+        "skill_sha256": sha256(skill.read_bytes()).hexdigest(),
+        "recipe_sha256": sha256((tmp_path / "case" / "recipe.py").read_bytes()).hexdigest(),
         "inputs": ["target", "depth"],
     }
+
+
+def test_failed_compile_exit_overrides_compiled_trace_and_skips_execution(tmp_path, monkeypatch):
+    make_fixture(tmp_path)
+    fake = _fake_live_cli("compiled")
+
+    def fail_after_trace(argv, directory, name, timeout):
+        assert name == "calcify"
+        fake(argv, directory, name, timeout)
+        return False
+
+    monkeypatch.setattr(acceptance, "run_command", fail_after_trace)
+    monkeypatch.setattr(acceptance, "execute_fixture", lambda *args: pytest.fail("executed"))
+    (result,) = run_fixtures(tmp_path, scripted_agents(tmp_path))
+    assert result["outcome"] == "compiled" and result["dry_run"] == "passed"
+    assert result["compile_ok"] is False and result["accepted"] is False
+    assert result["lint"] is None
+    assert result["failed_stage"] == "compile" and result["check_exit"] is None
+    assert not (tmp_path / "out" / "sample-0001" / "workspace").exists()
 
 
 @pytest.mark.parametrize(("rejected", "status"), [(1, 0), (2, 1)])
@@ -201,7 +292,12 @@ def test_live_main_requires_seven_of_eight_accepted(
 
     monkeypatch.setattr(acceptance, "execute_fixture", execute)
     arguments = ["--fixtures", str(tmp_path / "fixtures")]
-    arguments += ["--output", str(tmp_path / "out"), "--agent-config", str(tmp_path / "a.json")]
+    arguments += [
+        "--output",
+        str(tmp_path / "out"),
+        "--agent-config",
+        str(scripted_agents(tmp_path)),
+    ]
     assert acceptance.main(arguments) == status
     assert f"accepted={8 - rejected}/8" in capsys.readouterr().out
     lines = (tmp_path / "out" / "results.jsonl").read_text(encoding="utf-8").splitlines()
@@ -388,6 +484,9 @@ def test_fixture_runs_real_cli_binds_values_and_checks_return_and_emits(tmp_path
     skill = Path(json.loads((fixture / "fixture.json").read_bytes())["skill"])
     skill.write_bytes(skill.read_bytes().replace(b"\n", newline))
     skill_source = skill.read_bytes()
+    resource = skill.parent / "references" / "style.md"
+    resource.parent.mkdir()
+    resource.write_bytes("Style — café".encode() + newline)
     (fixture / "workspace" / "example.txt").write_bytes(
         b"one\ntwo\nthree\n".replace(b"\n", newline)
     )
@@ -429,9 +528,20 @@ def test_fixture_runs_real_cli_binds_values_and_checks_return_and_emits(tmp_path
         json.loads(line) for line in (tmp_path / "out" / "results.jsonl").read_bytes().splitlines()
     ]
     assert rows == [result]
+    manifest = json.loads((tmp_path / "out" / "manifest.json").read_bytes())
+    assert manifest["calcifier"] == __version__ and manifest["python"] == sys.version
+    assert manifest["limits"] == {"model_calls": 3, "wall_seconds": 300}
+    assert manifest["required_share"] == 7 / 8 and manifest["repeat"] == 1
+    assert manifest["timeout_seconds"] == 90
+    assert manifest["roles"]["compiler"]["version"] is None
+    assert "agent-data.json" not in json.dumps(manifest)
+    pins = manifest["fixtures"]["count"]
+    assert pins["skill_sha256"] == result["skill_sha256"] == sha256(skill_source).hexdigest()
+    assert pins["resources"] == {"references/style.md": sha256(resource.read_bytes()).hexdigest()}
+    assert pins["fixture_sha256"] == sha256((fixture / "fixture.json").read_bytes()).hexdigest()
     summary = json.loads((tmp_path / "out" / "SUMMARY.json").read_bytes())
     assert summary["accepted"] == summary["total"] == 1
-    assert summary["fixtures"] == {"count": {"accepted": 1, "total": 1}}
+    assert summary["fixtures"] == {"count": {k: v for k, v in summary.items() if k != "fixtures"}}
     assert summary["failed_stage"]["null"] == 1
 
 
@@ -516,7 +626,11 @@ def test_repeat_freshly_compiles_sorted_fixtures_and_binds_changed_names(tmp_pat
     printed = capsys.readouterr().out
     assert "accepted=4/4" in printed and str(tmp_path / "sources") not in printed
     summary = json.loads((tmp_path / "out" / "SUMMARY.json").read_bytes())
-    assert summary["fixtures"] == {name: {"accepted": 2, "total": 2} for name in ("alpha", "zeta")}
+    assert set(summary["fixtures"]) == {"alpha", "zeta"}
+    for counts in summary["fixtures"].values():
+        assert counts["accepted"] == counts["total"] == 2
+        assert counts["budget_misses"] == counts["baseline_fallbacks"] == 0
+        assert counts["failed_stage"]["null"] == 2
 
 
 @pytest.mark.parametrize("has_workspace", [True, False])
@@ -575,11 +689,29 @@ def test_baseline_fallback_stops_before_setup_or_binding(tmp_path):
     (result,) = run_fixtures(tmp_path, config)
 
     assert result["outcome"] == "baseline_retained" and result["failed_stage"] == "compile"
+    assert result["compile_ok"] and result["dry_run"] == "unverified"
     assert result["accepted"] is False and result["bound_inputs"] == {}
     case = tmp_path / "out" / "sample-0001"
     assert not (case / "workspace").exists() and not (case / "setup.stdout").exists()
     calls = [json.loads(line) for line in (tmp_path / "calls.jsonl").read_bytes().splitlines()]
     assert all(call["phase"] == "compiler" for call in calls)
+
+
+@pytest.mark.parametrize("check_exit", [0, 7])
+def test_budget_misses_preserve_independent_check_evidence(tmp_path, check_exit):
+    make_fixture(tmp_path, check=[sys.executable, "-c", f"raise SystemExit({check_exit})"])
+    config = scripted_agents(tmp_path, sources=["x", "y", "z", _COUNT_RECIPE])
+    (result,) = run_fixtures(tmp_path, config)
+    assert result["model_calls"] == 4 and result["budget_ok"] is False
+    assert result["exec_ok"] is True and result["check_exit"] == check_exit
+    assert result["accepted"] is False
+    stage = "budget" if check_exit == 0 else "check"
+    assert result["failed_stage"] == stage
+    summary = json.loads((tmp_path / "out" / "SUMMARY.json").read_bytes())
+    assert summary["budget_misses"] == summary["failed_stage"][stage] == 1
+    assert summary["failed_stage"]["compile"] == 0
+    assert summary["fixtures"]["count"]["budget_misses"] == 1
+    assert summary["fixtures"]["count"]["failed_stage"][stage] == 1
 
 
 def test_unverified_dry_run_still_requires_a_passing_real_execution(tmp_path):
@@ -597,9 +729,33 @@ def test_unverified_dry_run_still_requires_a_passing_real_execution(tmp_path):
 
     assert result["outcome"] == "compiled" and result["dry_run"] == "unverified", result
     assert result["accepted"] is True and result["exec_ok"] is True and result["check_exit"] == 0
+    summary = json.loads((tmp_path / "out" / "SUMMARY.json").read_bytes())
+    assert summary["dry_run"] == {"unverified": 1, "passed": 0, "failed": 0, "not run": 0}
     trace = json.loads((tmp_path / "out" / "sample-0001" / "compiler-trace.json").read_bytes())
     event = next(event for event in trace["events"] if event["phase"] == "dry_run")
     assert "required recipe input cannot be synthesized" in event["detail"]
+
+
+def test_manifest_records_builtin_versions_without_probing_command_adapters(tmp_path, monkeypatch):
+    fixture = acceptance.load_fixture(make_fixture(tmp_path))
+    config = scripted_agents(tmp_path)
+    data = json.loads(config.read_bytes())
+    data["agents"]["worker"]["target"] = {"builtin": "codex"}
+    config.write_bytes(json.dumps(data).encode())
+    probes = []
+
+    def probe(argv, **kwargs):
+        probes.append(argv)
+        if argv[0] == "git":
+            raise subprocesses.ProcessStartError("git unavailable")
+        return subprocesses.ProcessResult(tuple(argv), 0, b"version 1.2.3\n", b"")
+
+    monkeypatch.setattr(acceptance, "run_process", probe)
+    manifest = acceptance._run_manifest([fixture], config, 30, 2)
+    assert probes == [["codex", "--version"], ["git", "rev-parse", "HEAD"]]
+    assert manifest["revision"] is None and manifest["repeat"] == 2
+    assert manifest["roles"]["worker"]["version"] == "version 1.2.3"
+    assert manifest["roles"]["compiler"]["version"] is None
 
 
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
@@ -682,16 +838,14 @@ def test_mode_specific_arguments_are_required_and_not_silently_ignored(arguments
 
 
 @pytest.mark.parametrize("failure", ["timeout", "missing"])
-def test_fixture_command_failures_preserve_diagnostics(tmp_path, monkeypatch, failure):
+def test_fixture_command_failures_preserve_diagnostics(tmp_path, failure):
     (tmp_path / "workspace").mkdir()
-
-    def run(argv, **kwargs):
-        if failure == "timeout":
-            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
-        raise FileNotFoundError("executable missing")
-
-    monkeypatch.setattr(acceptance.subprocess, "run", run)
-    assert acceptance.fixture_command(["command"], tmp_path, "exec", 1, {}) is None
+    argv = (
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+        if failure == "timeout"
+        else [str(tmp_path / "missing")]
+    )
+    assert acceptance.fixture_command(argv, tmp_path, "exec", 1, dict(os.environ)) is None
     assert (tmp_path / "exec.stderr").read_bytes()
     result = acceptance.run_result(tmp_path, None)
     assert result["ok"] is False and "could not read run trace" in result["error"]

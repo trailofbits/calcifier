@@ -31,6 +31,7 @@ from .metadata import parse_metadata_namespace, split_metadata
 from .recipe import (
     RecipeError,
     RecipeSnapshot,
+    _graceful_termination,
     coerce_cli_inputs,
     load_recipe_snapshot,
     read_recipe_snapshot,
@@ -406,6 +407,7 @@ def _require_runtime_roles(registry: Registry, compiler: str) -> None:
         )
 
 
+@_graceful_termination()
 def _cmd_calcify(args: argparse.Namespace) -> int:
     # Compiler modules load only for compiler commands; `exec`/`run` stay lean.
     from .calcify import (

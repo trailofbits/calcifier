@@ -2,8 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Live acceptance runs record versions, limits, and input hashes in
+  `manifest.json` for owners comparing fresh compilations.
+
 ### Fixed
 
+- Tool calls respect the shared recipe deadline. Subprocess tools use the
+  shorter of their configured timeout and the remaining wall time.
+- The compiler dry-runs each selected baseline with stub agents. It reports
+  coverage gaps as `unverified` and stops publication on deterministic failures.
+- Graph builds write the catalog in staging so a write failure leaves the
+  destination free for a retry.
+- The acceptance runner rejects failed compiler commands even when the trace
+  reports success. It stops subprocess trees on timeout, retains both logs,
+  and reports budget misses alongside outcome failures for each fixture (#17).
 - Computed assignment targets taint their mutated container without tainting
   selector inputs or built-ins. Helper mutations retain model-derived taint
   when their containers return to the caller (#22).
