@@ -7,14 +7,19 @@ import logging
 import math
 import os
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from .agent_events import AgentActivity, AgentProvider
+from .agent_events import AgentActivity, AgentProvider, capture_agent_activity
 from .atomic_io import atomic_write
 from .catalog import _merge_skill_catalogs, discover_sibling_skill_catalog
-from .compiler_activity import DEFAULT_COMPILATION_TIMEOUT, CompilerDeadline
+from .compiler_activity import (
+    DEFAULT_COMPILATION_TIMEOUT,
+    CompilerDeadline,
+    capture_compilation,
+    record_compiler_error,
+)
 from .diagnostics import CalcifyError, render_diagnostics
 from .dry_run import DryRunResult
 from .hashing import sha256_hex
@@ -30,7 +35,12 @@ from .recipe_ast import (
     signature_for_node,
 )
 from .registry import Registry
-from .repair import _MAX_COMPILER_CALLS, SourceCompileContext, compile_source
+from .repair import (
+    _MAX_COMPILER_CALLS,
+    SourceCompileContext,
+    _require_dry_run_success,
+    compile_source,
+)
 from .skill_package import add_resource_sources, discover_resources, manifest_summary
 from .source_quality import SourceQualityError, format_source, resolve_python_version
 from .validation import is_positive_number
@@ -114,7 +124,6 @@ def prepare_artifact(  # noqa: C901 - baseline preparation and compiler improvem
     Invalid inputs or failure without a usable baseline raise CalcifyError.
     """
     activity = activity or AgentActivity()
-    activity.suitability_note = None
     if max_compiler_calls is not None and (
         type(max_compiler_calls) is not int or not 1 <= max_compiler_calls <= _MAX_COMPILER_CALLS
     ):
@@ -122,126 +131,148 @@ def prepare_artifact(  # noqa: C901 - baseline preparation and compiler improvem
     deadline = CompilerDeadline(
         DEFAULT_COMPILATION_TIMEOUT if compilation_timeout is None else compilation_timeout
     )
-    provider = registry.get(compiler)
-    skill_bytes = skill_path.read_bytes()
-    resources = discover_resources(skill_path)
-    if resource_sources is not None:
+    with capture_compilation(activity, deadline):
+        provider = registry.get(compiler)
+        skill_bytes = skill_path.read_bytes()
         try:
-            resources = add_resource_sources(skill_path, resources, resource_sources)
-        except (OSError, ValueError) as exc:
-            raise CalcifyError(f"invalid explicit compiler resources: {exc}") from exc
-    target = _output_path(skill_path, output)
-    python_version = resolve_python_version(target, python_version)
-    skill_text = skill_bytes.decode("utf-8")
-    agent_roles = tuple(role for role in registry.known() if role != compiler)
-    wall_seconds = runtime_wall_seconds or _configured_runtime_wall_seconds(provider, timeout)
-    effective_catalog = _merge_skill_catalogs(
-        discover_sibling_skill_catalog(skill_path),
-        skill_catalog or {},
-    )
-    baseline = None
-    if agent_roles:
-        from .baseline import baseline_source, catalog_context
+            skill_text = skill_bytes.decode("utf-8")
+            resources = discover_resources(skill_path)
+        except UnicodeDecodeError as exc:
+            raise CalcifyError(f"skill {skill_path} is not valid UTF-8: {exc}") from exc
+        if resource_sources is not None:
+            try:
+                resources = add_resource_sources(skill_path, resources, resource_sources)
+            except (OSError, ValueError) as exc:
+                raise CalcifyError(f"invalid explicit compiler resources: {exc}") from exc
+        target = _output_path(skill_path, output)
+        python_version = resolve_python_version(target, python_version)
+        agent_roles = tuple(role for role in registry.known() if role != compiler)
+        capabilities = {role: registry.get(role).capabilities for role in agent_roles}
+        wall_seconds = runtime_wall_seconds or _configured_runtime_wall_seconds(provider, timeout)
+        effective_catalog = _merge_skill_catalogs(
+            discover_sibling_skill_catalog(skill_path),
+            skill_catalog or {},
+        )
+        baseline = None
+        if agent_roles:
+            from .baseline import baseline_source, catalog_context
 
-        instructions, references = catalog_context(effective_catalog, target)
-        worker_role = "worker" if "worker" in agent_roles else agent_roles[0]
-        source = baseline_source(
-            skill_text,
-            role=worker_role,
-            resources=tuple(entry.path for entry in resources),
-            worker_timeout_seconds=_configured_runtime_wall_seconds(registry.get(worker_role), None)
-            or 900,
-            wall_seconds=runtime_wall_seconds,
-            instructions=interface_requirements + "\n" + instructions,
-            reference_paths=references,
-        )
-        source = attach_metadata(
-            source,
-            skill_path,
-            resources,
-            recipe_path=target,
-            skill_sha256=sha256_hex(skill_bytes),
-            outcome="baseline_retained",
-        )
-        baseline = PreparedArtifact(
-            target, _checked_artifact(source, target, python_version), "baseline_retained"
-        )
-    if baseline is not None:
-        activity.record_event("baseline", "prepared")
-    if not optimize:
-        if baseline is None:
-            raise CalcifyError("a baseline requires a configured runtime agent role")
-        activity.outcome = baseline.outcome
-        activity.retained_reason = "optimization disabled"
-        activity.dry_run = baseline.dry_run
-        activity.record_event("baseline", "retained", detail="optimization disabled")
-        return baseline
+            instructions, references = catalog_context(effective_catalog, target)
+            worker_role = "worker" if "worker" in agent_roles else agent_roles[0]
+            source = baseline_source(
+                skill_text,
+                role=worker_role,
+                resources=tuple(entry.path for entry in resources),
+                worker_timeout_seconds=_configured_runtime_wall_seconds(
+                    registry.get(worker_role), None
+                )
+                or 900,
+                wall_seconds=runtime_wall_seconds,
+                instructions=interface_requirements + "\n" + instructions,
+                reference_paths=references,
+            )
+            source = attach_metadata(
+                source,
+                skill_path,
+                resources,
+                recipe_path=target,
+                skill_sha256=sha256_hex(skill_bytes),
+                outcome="baseline_retained",
+            )
+            baseline = PreparedArtifact(
+                target, _checked_artifact(source, target, python_version), "baseline_retained"
+            )
+            activity.record_event("baseline", "prepared")
 
-    def finalize_source(source: str) -> str:
-        return attach_metadata(
-            source,
-            skill_path,
-            resources,
-            recipe_path=target,
-            subrecipes=_child_recipe_pins(source, target, effective_catalog),
-            skill_sha256=sha256_hex(skill_bytes),
-            interface_requirements=interface_requirements,
-        )
+        def retain_baseline(candidate: PreparedArtifact, reason: str) -> PreparedArtifact:
+            try:
+                with capture_agent_activity(activity):
+                    outcome = _require_dry_run_success(
+                        candidate.source,
+                        recipe_path=target,
+                        skill_path=skill_path,
+                        resource_entries=tuple(resources),
+                        agent_capabilities=capabilities,
+                    )
+            except CalcifyError as error:
+                activity.outcome = "failed"
+                activity.record_event("baseline", "failed", detail=str(error))
+                raise
+            activity.outcome = candidate.outcome
+            activity.retained_reason = reason
+            activity.dry_run = outcome
+            activity.record_event("baseline", "retained", detail=reason)
+            return replace(candidate, dry_run=outcome)
 
-    try:
-        context = SourceCompileContext(
-            skill_text=skill_text,
-            provider=provider,
-            resource_manifest=manifest_summary(resources) or "(none)",
-            agent_roles=agent_roles,
-            agent_capabilities={role: registry.get(role).capabilities for role in agent_roles},
-            timeout=timeout,
-            runtime_wall_seconds=wall_seconds,
-            catalog={
-                name: Path(
-                    os.path.relpath(Path(path).resolve(), target.parent.resolve())
-                ).as_posix()
-                for name, path in effective_catalog.items()
-            },
-            activity=activity,
-            source_path=target,
-            python_version=python_version,
-            resource_paths=frozenset(entry.path for entry in resources),
-            skill_path=skill_path,
-            resource_entries=tuple(resources),
-            interface_requirements=interface_requirements,
-            max_calls=max_compiler_calls
-            if max_compiler_calls is not None
-            else (5 if baseline is not None else _MAX_COMPILER_CALLS),
-            deadline=deadline,
-            finalize_source=finalize_source,
-        )
-        compiled = compile_source(context)
-        result = PreparedArtifact(
-            target, compiled.source, "compiled", compiled.dry_run, compiled.suitability_note
-        )
-        deadline.remaining()
-    except CalcifyError as exc:
-        activity.suitability_note = None
-        if baseline is None:
-            raise
-        # A rejected improvement cannot make a stale baseline publishable.
-        if skill_path.read_bytes() != skill_bytes:
-            raise CalcifyError("skill changed during compilation") from exc
-        from .compiler_resources import stage_compiler_resources
+        if not optimize:
+            if baseline is None:
+                raise CalcifyError("a baseline requires a configured runtime agent role")
+            return retain_baseline(baseline, "optimization disabled")
 
-        with tempfile.TemporaryDirectory(prefix="calcifier-baseline-") as directory:
-            stage_compiler_resources(Path(directory), skill_path, skill_text, tuple(resources))
-        activity.outcome = baseline.outcome
-        activity.retained_reason = str(exc)
-        activity.dry_run = baseline.dry_run
-        activity.record_event("baseline", "retained", detail=str(exc))
-        logger.warning("Compiler improvement rejected; retaining baseline: %s", exc)
-        return baseline
-    activity.outcome = result.outcome
-    activity.dry_run = result.dry_run
-    activity.record_event("baseline", "replaced")
-    return result
+        def finalize_source(source: str) -> str:
+            return attach_metadata(
+                source,
+                skill_path,
+                resources,
+                recipe_path=target,
+                subrecipes=_child_recipe_pins(source, target, effective_catalog),
+                skill_sha256=sha256_hex(skill_bytes),
+                interface_requirements=interface_requirements,
+            )
+
+        try:
+            context = SourceCompileContext(
+                skill_text=skill_text,
+                provider=provider,
+                resource_manifest=manifest_summary(resources) or "(none)",
+                agent_roles=agent_roles,
+                agent_capabilities=capabilities,
+                timeout=timeout,
+                runtime_wall_seconds=wall_seconds,
+                catalog={
+                    name: Path(
+                        os.path.relpath(Path(path).resolve(), target.parent.resolve())
+                    ).as_posix()
+                    for name, path in effective_catalog.items()
+                },
+                activity=activity,
+                source_path=target,
+                python_version=python_version,
+                resource_paths=frozenset(entry.path for entry in resources),
+                skill_path=skill_path,
+                resource_entries=tuple(resources),
+                interface_requirements=interface_requirements,
+                max_calls=max_compiler_calls
+                if max_compiler_calls is not None
+                else (5 if baseline is not None else _MAX_COMPILER_CALLS),
+                deadline=deadline,
+                finalize_source=finalize_source,
+            )
+            compiled = compile_source(context)
+            result = PreparedArtifact(
+                target, compiled.source, "compiled", compiled.dry_run, compiled.suitability_note
+            )
+            deadline.remaining()
+        except CalcifyError as exc:
+            activity.suitability_note = None
+            if baseline is None:
+                raise
+            activity.outcome = "in_progress"
+            activity.record_event("compiler", "failed", detail=str(exc))
+            # A rejected improvement cannot make a stale baseline publishable.
+            if skill_path.read_bytes() != skill_bytes:
+                raise CalcifyError("skill changed during compilation") from exc
+            from .compiler_resources import stage_compiler_resources
+
+            with tempfile.TemporaryDirectory(prefix="calcifier-baseline-") as directory:
+                stage_compiler_resources(Path(directory), skill_path, skill_text, tuple(resources))
+            result = retain_baseline(baseline, str(exc))
+            logger.warning("Compiler improvement rejected; retaining baseline: %s", exc)
+            return result
+        activity.outcome = result.outcome
+        activity.dry_run = result.dry_run
+        activity.record_event("baseline", "replaced")
+        return result
 
 
 def _checked_artifact(source: str, target: Path, python_version: str | None) -> str:
@@ -287,7 +318,12 @@ def calcify_file(
         activity=activity,
         python_version=python_version,
     )
-    _atomic_write_text(artifact.path, artifact.source)
+    try:
+        _atomic_write_text(artifact.path, artifact.source)
+    except (KeyboardInterrupt, OSError) as exc:
+        if activity is not None:
+            record_compiler_error(activity, exc)
+        raise
     logger.info("Calcified %s -> %s", skill_path, artifact.path)
     return artifact.path
 

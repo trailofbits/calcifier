@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .clock import SuspendAwareTimer
 from .exceptions import RecipeFailure
-from .validation import is_positive_number
+from .validation import bounded_timeout, is_positive_number
 
 
 class BudgetExceeded(RecipeFailure):
@@ -58,6 +58,12 @@ class BudgetState:
     def remaining_wall_seconds(self) -> float:
         return self.budget.max_wall_seconds - self._timer.elapsed()
 
-    def check_wall(self) -> None:
-        if self.remaining_wall_seconds() <= 0:
+    def check_wall(self) -> float:
+        remaining = self.remaining_wall_seconds()
+        if remaining <= 0:
             raise BudgetExceeded(f"wall-clock budget exhausted ({self.budget.max_wall_seconds:g}s)")
+        return remaining
+
+    def process_timeout(self, configured: float) -> float:
+        """Never start a process after the shared deadline or extend its local limit."""
+        return bounded_timeout(configured, self.check_wall())

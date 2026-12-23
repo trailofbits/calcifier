@@ -6,13 +6,15 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from math import inf, nan
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import pytest
 
-from calcifier import subprocesses
+from calcifier import subprocesses, trace
 from calcifier.subprocesses import (
     MAX_TIMEOUT_SECONDS,
     ProcessOutputLimitError,
@@ -103,6 +105,41 @@ def test_run_process_enforces_timeout():
             timeout_seconds=0.05,
             max_output_bytes=1024,
         )
+
+
+@pytest.mark.parametrize("surface", ["command", "tool"])
+def test_process_wait_does_not_restore_time_spent_launching(tmp_path, monkeypatch, surface):
+    from calcifier import Budget, run_command
+    from calcifier.budget import BudgetExceeded, BudgetState
+    from calcifier.tools import SubprocessToolProvider, SubprocessToolSpec
+
+    marker = tmp_path / "late"
+    program = (
+        "import time; from pathlib import Path; time.sleep(1); "
+        f"Path({str(marker)!r}).touch(); print(1)"
+    )
+    argv = [sys.executable, "-c", program]
+    budget = BudgetState(Budget(None, 10))
+    start = subprocesses._start_process
+
+    def slow_launch(*args, **kwargs):
+        # Simulate setup using all but 100 ms of the original allowance.
+        end = time.monotonic() + 0.1
+        monkeypatch.setattr(budget, "remaining_wall_seconds", lambda: end - time.monotonic())
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(subprocesses, "_start_process", slow_launch)
+    with (
+        trace.active_run(budget_state=budget),
+        trace.step_frame("measure", int, {}),
+        pytest.raises(BudgetExceeded),
+    ):
+        if surface == "command":
+            run_command(argv, timeout_seconds=10)
+        else:
+            provider = SubprocessToolProvider(SubprocessToolSpec(tuple(argv)))
+            provider.invoke("Measure")
+    assert not marker.exists()
 
 
 def test_wait_bounded_counts_suspend_time_when_monotonic_pauses(monkeypatch):
@@ -236,6 +273,39 @@ def test_run_process_timeout_escalates_for_descendant_ignoring_sigterm(
     assert int(pid_path.read_text()) > 0
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
+@pytest.mark.parametrize("groups", [0, 1, 10])
+def test_cleanup_grants_at_most_one_extra_wait_for_nested_groups(tmp_path, monkeypatch, groups):
+    process = SimpleNamespace(pid=1234, poll=lambda: 0)
+    signals, waits = [], []
+    grace = subprocesses._TERMINATION_GRACE_SECONDS
+
+    def wait(_process, seconds):
+        waits.append((signals[-1], seconds))
+        return False
+
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: signals.append(sig))
+    monkeypatch.setattr(subprocesses, "_wait_for_process_group_exit", wait)
+    monkeypatch.setattr(
+        subprocesses.SuspendAwareTimer, "start", lambda: SimpleNamespace(elapsed=lambda: grace)
+    )
+    marker = tmp_path / "group"
+    monkeypatch.setenv(subprocesses._SUPERVISION_LOCK, str(marker))
+    with marker.open("w+b") as lock:
+        with ExitStack() as stack:
+            for _ in range(groups):
+                subprocesses._register_nested_group(stack)
+            assert subprocesses._has_nested_groups(lock.fileno()) is bool(groups)
+            subprocesses._terminate_process_group(
+                cast("subprocess.Popen[bytes]", process), lock=lock.fileno()
+            )
+        assert not subprocesses._has_nested_groups(lock.fileno())
+
+    term, kill = subprocesses.signal.SIGTERM, subprocesses.signal.SIGKILL
+    assert signals == [term, kill]
+    assert waits == [(term, grace)] * (2 if groups else 1) + [(kill, grace)]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 def test_run_process_drains_descendant_output_after_group_leader_exits():
     child = "import time; time.sleep(1.1); print('late output')"
@@ -255,9 +325,82 @@ def test_run_process_drains_descendant_output_after_group_leader_exits():
     assert result.stdout == b"late output\n"
 
 
-def test_run_process_interrupt_terminates_process(monkeypatch):
+def test_interrupted_run_stops_new_processes_in_workers_and_children(monkeypatch):
+    def unexpected_start(*args, **kwargs):
+        pytest.fail("interrupted worker launched a command")
+
+    with monkeypatch.context() as patch, trace.active_run() as run:
+        patch.setattr(subprocesses, "_start_process", unexpected_start)
+        worker = trace.fork_run_context(run)
+        with trace.activate_context(worker), trace.active_run():
+            run.interrupted.set()
+            with pytest.raises(KeyboardInterrupt):
+                run_process(["unused"], timeout_seconds=1, max_output_bytes=100)
+
+    with trace.active_run():
+        result = run_process([sys.executable, "-V"], timeout_seconds=10, max_output_bytes=100)
+        assert result.returncode == 0
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+@pytest.mark.parametrize("sig", [subprocesses.signal.SIGTERM, subprocesses.signal.SIGINT])
+def test_launch_defers_termination_until_the_process_has_a_cleanup_owner(monkeypatch, sig):
+    start = subprocesses._start_process
+    started = []
+
+    def signal_on_start(*args, **kwargs):
+        process = start(*args, **kwargs)
+        started.append(process)
+        os.kill(os.getpid(), sig)
+        return process
+
+    monkeypatch.setattr(subprocesses, "_start_process", signal_on_start)
+    expected = (
+        subprocesses.GracefulTermination
+        if sig == subprocesses.signal.SIGTERM
+        else KeyboardInterrupt
+    )
+    previous = subprocesses.signal.getsignal(sig)
+    try:
+        with subprocesses.graceful_termination(), pytest.raises(expected):
+            run_process(
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                stdin=b"input",
+                timeout_seconds=5,
+                max_output_bytes=1024,
+            )
+        (process,) = started
+        assert process.poll() is not None
+        assert subprocesses.signal.getsignal(sig) is previous
+        for stream in (process.stdin, process.stdout, process.stderr):
+            assert stream.closed
+    finally:
+        for process in started:
+            with process:
+                if process.poll() is None:
+                    process.kill()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX SIGTERM")
+def test_launch_failure_does_not_swallow_pending_termination(monkeypatch):
+    previous = subprocesses.signal.getsignal(subprocesses.signal.SIGTERM)
+
+    def interrupted_start(*args, **kwargs):
+        os.kill(os.getpid(), subprocesses.signal.SIGTERM)
+        raise subprocesses.ProcessStartError("launch failed")
+
+    monkeypatch.setattr(subprocesses, "_start_process", interrupted_start)
+    with subprocesses.graceful_termination(), pytest.raises(subprocesses.GracefulTermination):
+        run_process(["unused"], timeout_seconds=1, max_output_bytes=1024)
+    assert subprocesses.signal.getsignal(subprocesses.signal.SIGTERM) is previous
+
+
+@pytest.mark.parametrize("stage", ["first-reader", "writer", "wait"])
+def test_run_process_interrupt_terminates_process(monkeypatch, stage):
     started: list[subprocess.Popen[bytes]] = []
     real_start = subprocesses._start_process
+    start_thread = subprocesses.threading.Thread.start
+    thread_count = 0
 
     def capture_start(*args, **kwargs):  # noqa: ANN002, ANN003
         process = real_start(*args, **kwargs)
@@ -266,20 +409,37 @@ def test_run_process_interrupt_terminates_process(monkeypatch):
 
     def interrupt(*args, **kwargs):  # noqa: ANN002, ANN003
         del args, kwargs
-        raise KeyboardInterrupt
+        raise KeyboardInterrupt("interrupted wait")
+
+    def start_worker(thread):
+        nonlocal thread_count
+        thread_count += 1
+        if stage == "writer" and thread_count == 3:
+            raise RuntimeError("no more threads")
+        start_thread(thread)
+        if stage == "first-reader" and thread_count == 1:
+            raise KeyboardInterrupt("interrupted read")
 
     monkeypatch.setattr(subprocesses, "_start_process", capture_start)
-    monkeypatch.setattr(subprocesses, "_wait_bounded", interrupt)
+    if stage == "wait":
+        monkeypatch.setattr(subprocesses, "_wait_bounded", interrupt)
+    else:
+        monkeypatch.setattr(subprocesses.threading.Thread, "start", start_worker)
 
-    with pytest.raises(KeyboardInterrupt):
+    expected = RuntimeError if stage == "writer" else KeyboardInterrupt
+    with pytest.raises(expected, match="no more threads|interrupted"):
         run_process(
             [sys.executable, "-c", "import time; time.sleep(10)"],
+            stdin=None if stage == "wait" else b"input",
             timeout_seconds=2,
             max_output_bytes=1024,
         )
 
     assert len(started) == 1
-    assert started[0].poll() is not None
+    (process,) = started
+    assert process.poll() is not None
+    for stream in (process.stdin, process.stdout, process.stderr):
+        assert stream is None or stream.closed
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX detached session")

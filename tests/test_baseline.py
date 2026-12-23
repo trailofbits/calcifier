@@ -11,6 +11,7 @@ from calcifier.agent_events import AgentActivity, AgentProvider, AgentResult
 from calcifier.artifact import calcify_file, prepare_artifact, render_summary
 from calcifier.baseline import is_baseline
 from calcifier.compiler_activity import render_compiler_activity
+from calcifier.diagnostics import CalcifyError
 from calcifier.portable import lint_portable
 from calcifier.recipe import load_recipe
 from calcifier.recipe_ast import (
@@ -320,6 +321,40 @@ def test_compiler_only_registry_cannot_return_an_unrunnable_fallback(tmp_path):
         prepare_artifact(skill, registry)
 
 
+def test_baseline_only_records_its_own_dry_run_without_calling_providers(tmp_path):
+    worker = Worker()
+    skill, registry, compiler = setup_skill(tmp_path, worker)
+    activity = AgentActivity()
+    artifact = prepare_artifact(skill, registry, activity=activity, optimize=False)
+    assert not compiler.calls and not worker.prompts
+    assert artifact.dry_run is not None and artifact.dry_run == activity.dry_run
+    assert artifact.dry_run.status == "unverified" and artifact.dry_run.step == "deliver"
+    assert activity.events[-2]["phase"] == "dry_run"
+    assert activity.events[-2]["status"] == "unverified"
+    assert not artifact.path.exists()
+
+
+def test_broken_baseline_fails_before_publication(tmp_path, monkeypatch):
+    from calcifier.baseline import baseline_source
+
+    def broken(*args, **kwargs):
+        return baseline_source(*args, **kwargs).replace(
+            "scope = Path(target).resolve()", "scope = Path(target.split()[99]).resolve()"
+        )
+
+    monkeypatch.setattr("calcifier.baseline.baseline_source", broken)
+    skill, registry, _ = setup_skill(tmp_path, Worker())
+    destination = tmp_path / "recipe.py"
+    destination.write_bytes(b"# original\n")
+    activity = AgentActivity()
+    with pytest.raises(CalcifyError, match="dry run failed: IndexError"):
+        calcify_file(skill, registry, output=destination, activity=activity)
+    assert destination.read_bytes() == b"# original\n"
+    assert activity.outcome == "failed"
+    assert activity.events[-2]["phase"] == "dry_run" and activity.events[-2]["status"] == "failed"
+    assert activity.events[-1]["phase"] == "baseline" and activity.events[-1]["status"] == "failed"
+
+
 @pytest.mark.parametrize("changed", ["skill", "resource"])
 def test_input_drift_cannot_publish_a_prepared_baseline(tmp_path, monkeypatch, changed):
     from calcifier.diagnostics import CalcifyError
@@ -339,7 +374,7 @@ def test_input_drift_cannot_publish_a_prepared_baseline(tmp_path, monkeypatch, c
 
 @pytest.mark.parametrize("optimized_child", [False, True])
 def test_graph_and_catalog_fallbacks_preserve_child_sources_and_execute(
-    tmp_path, monkeypatch, optimized_child
+    tmp_path, monkeypatch, optimized_child, caplog
 ):
     from calcifier.catalog import load_skill_catalog
     from calcifier.graph_build import build_graph
@@ -385,6 +420,9 @@ def test_graph_and_catalog_fallbacks_preserve_child_sources_and_execute(
     catalog = load_skill_catalog(catalog_path)
     assert len(compiler.calls) == (4 if optimized_child else 3)
     for name in ("parent", "child", "grandchild"):
+        assert any(
+            msg.startswith(f"{name}: dry run: unverified at deliver") for msg in caplog.messages
+        )
         path = catalog_path.parent / f"{name}.py"
         assert is_baseline(path.read_text(encoding="utf-8"))
         assert lint_portable(path) == []
@@ -393,6 +431,7 @@ def test_graph_and_catalog_fallbacks_preserve_child_sources_and_execute(
     standalone = prepare_artifact(
         skill, registry, output=tmp_path / "standalone.py", skill_catalog=catalog
     )
+    assert standalone.dry_run is not None and standalone.dry_run.step == "deliver"
     standalone.path.write_text(standalone.source, encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     for path in (catalog_path.parent / "parent.py", standalone.path):

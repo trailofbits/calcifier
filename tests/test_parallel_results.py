@@ -53,9 +53,8 @@ def test_completion_callback_is_serial_and_preserves_return_order(tmp_path, asyn
 class _QueuedPool:
     _max_workers = 2
 
-    def __enter__(self):
+    def __init__(self):
         self.queued = []
-        return self
 
     def submit(self, fn, worker):
         future = Future()
@@ -64,7 +63,7 @@ class _QueuedPool:
         self.queued.append((future, fn, worker))
         return future
 
-    def __exit__(self, *_exc):
+    def shutdown(self):
         for future, fn, worker in self.queued:
             if not future.done() and future.set_running_or_notify_cancel():
                 future.set_result(fn(worker))

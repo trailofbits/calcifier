@@ -2,8 +2,33 @@
 
 ## Unreleased
 
+### Added
+
+- Live acceptance runs record versions, limits, and the first trial's input
+  hashes for each fixture in `manifest.json`. Each row in `results.jsonl`
+  includes hashes of the staged skill, resources, compiled recipe, and agent
+  configuration for that trial. It also records built-in provider versions
+  on the execution path after fixture setup.
+
 ### Fixed
 
+- Tool calls respect the shared recipe deadline. Subprocess tools use the
+  shorter of their configured timeout and the remaining wall time. Commands
+  recheck the budget after recording a pending side effect.
+- The compiler dry-runs each selected baseline with stub agents. It reports
+  coverage gaps as `unverified` and stops publication on deterministic failures.
+- Compiler traces include setup and fallback time in `wall_seconds` and report
+  the selected recipe's `dry_run` separately from draft events. Staged recipes
+  resolve relative references from their destination as soon as the module loads.
+  Invalid UTF-8 and failed recipe writes now produce a terminal failure trace.
+- Graph builds report dry-run coverage gaps for each published node and write
+  the catalog in staging so a write failure leaves the destination free for a retry.
+- The acceptance runner rejects failed compiler commands even when the trace
+  reports success. It uses one configuration snapshot and checks the execution
+  trace against the compiled recipe and configuration. Interruptions stop commands
+  during preflight, dry runs, nested executions, and parallel shutdown. The runner
+  keeps both logs and reports budget misses alongside stage failures for each fixture.
+  A staging or resource discovery error fails only the affected trial (#17).
 - Computed assignment targets taint their mutated container without tainting
   selector inputs or built-ins. Helper mutations retain model-derived taint
   when their containers return to the caller (#22).

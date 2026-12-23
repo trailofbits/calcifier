@@ -6,7 +6,9 @@ with scripted agents and keeps produced/lint/exec counts. Live mode requires
 ``--repeat N`` times, bound by the worker role, executed in a workspace copy, and checked
 by its command. Acceptance requires compiled output within LIVE_LIMITS, successful real
 execution, and a passing fixture check. Lint and dry-run status are diagnostics only.
-Logs, bound inputs, run-result.json, results.jsonl and SUMMARY.json stay in --output.
+Live limits are three compiler calls and 300 compiler seconds per trial. At least
+seven eighths of all trials must pass. Logs, bound inputs, run-result.json,
+manifest.json, results.jsonl and SUMMARY.json stay in --output.
 """
 
 from __future__ import annotations
@@ -14,22 +16,33 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import math
 import os
+import platform
 import random
 import shutil
-import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from calcifier.agent_config import load_agent_config
+from calcifier import __version__
+from calcifier.agent_config import AgentConfiguration, load_agent_config
+from calcifier.atomic_io import atomic_write
 from calcifier.exceptions import CalcifierError
 from calcifier.filesystem_contract import FilesystemContract
+from calcifier.hashing import sha256_hex
 from calcifier.recipe_ast import import_resolver
 from calcifier.registry import configured_registry
+from calcifier.skill_package import discover_resources
+from calcifier.subprocesses import (
+    ProcessError,
+    graceful_termination,
+    run_logged_process,
+    run_process,
+)
 from calcifier.validation import is_positive_number
 
 EXCLUDED = {
@@ -87,28 +100,36 @@ def package_root(skill: Path) -> Path:
     return skill.parent
 
 
-def run_command(argv: list[str], directory: Path, name: str, timeout: int) -> bool:
+def run_command(argv: list[str], directory: Path, name: str, timeout: int | float) -> bool:
     environment = dict(os.environ, CALCIFIER_TRUST_STORE=str(directory / "trust.json"))
+    return _logged_command(argv, directory, name, timeout, environment, cwd=directory) == 0
+
+
+def _logged_command(
+    argv: list[str],
+    directory: Path,
+    name: str,
+    timeout: int | float,
+    environment: dict[str, str],
+    *,
+    cwd: Path,
+) -> int | None:
     with (
         (directory / f"{name}.stdout").open("wb") as stdout,
         (directory / f"{name}.stderr").open("wb") as stderr,
     ):
         try:
-            return (
-                subprocess.run(
-                    argv,
-                    cwd=directory,
-                    env=environment,
-                    stdout=stdout,
-                    stderr=stderr,
-                    timeout=timeout,
-                    check=False,
-                ).returncode
-                == 0
+            return run_logged_process(
+                argv,
+                cwd=cwd,
+                env=environment,
+                stdout=stdout,
+                stderr=stderr,
+                timeout_seconds=timeout,
             )
-        except (subprocess.TimeoutExpired, OSError) as error:
+        except (ProcessError, OSError) as error:
             stderr.write(str(error).encode("utf-8"))
-            return False
+            return None
 
 
 def stage_package(skill: Path, directory: Path) -> Path:
@@ -217,56 +238,138 @@ def recipe_signature(recipe: Path) -> dict[str, Any]:
     raise ValueError("recipe entry point not found")
 
 
-def run_live_case(skill: Path, directory: Path, config: Path, timeout: int) -> dict[str, object]:
-    """Compile one skill with the configured roles and collect what acceptance judges."""
-    copied_skill = stage_package(skill, directory)
+@dataclass(kw_only=True, slots=True)
+class Trial:
+    """Evidence for one compile, execution and independent check."""
+
+    fixture: str
+    repeat: int
+    configuration_hash: str
+    skill: str
+    skill_sha256: str | None = None
+    resources: dict[str, str] | None = None
+    recipe_sha256: str | None = None
+    compile_ok: bool = False
+    outcome: str = "failed"
+    model_calls: int | None = None
+    wall_seconds: float | None = None
+    lint: bool | None = None
+    dry_run: str = "not run"
+    inputs: list[str] = field(default_factory=list)
+    setup_ok: bool = False
+    bound_inputs: dict[str, Any] = field(default_factory=dict)
+    binding_ok: bool = False
+    exec_provider_versions: dict[str, str | None] | None = None
+    exec_seconds: float | None = None
+    exec_ok: bool = False
+    check_exit: int | None = None
+    error: str | None = None
+
+    def read_compiler_trace(self, path: Path) -> None:
+        """Use the selected recipe's result. Progress events can describe rejected drafts."""
+        try:
+            payload = json.loads(path.read_bytes())
+        except (OSError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        outcome = payload.get("outcome")
+        self.outcome = outcome if isinstance(outcome, str) else "failed"
+        calls, seconds = payload.get("model_calls"), payload.get("wall_seconds")
+        self.model_calls = calls if type(calls) is int and calls >= 0 else None
+        # json.loads also accepts NaN and Infinity. Keep results.jsonl valid JSON.
+        numeric = type(seconds) is int or (isinstance(seconds, float) and math.isfinite(seconds))
+        self.wall_seconds = seconds if numeric and seconds >= 0 else None
+        dry_run = payload.get("dry_run")
+        self.dry_run = dry_run if dry_run in ("passed", "failed", "unverified") else "not run"
+
+    @property
+    def budget_ok(self) -> bool | None:
+        calls, seconds = self.model_calls, self.wall_seconds
+        if calls is None or seconds is None:
+            return None
+        return calls <= LIVE_LIMITS["model_calls"] and seconds <= LIVE_LIMITS["wall_seconds"]
+
+    @property
+    def can_execute(self) -> bool:
+        """Keep check evidence for over-budget compilations with valid metrics."""
+        return (
+            self.compile_ok
+            and self.outcome == "compiled"
+            and self.recipe_sha256 is not None
+            and self.budget_ok is not None
+        )
+
+    @property
+    def failed_stage(self) -> str | None:
+        """A budget miss still permits execution and never hides a stage failure."""
+        if not self.can_execute:
+            return "compile"
+        if not self.setup_ok:
+            return "setup"
+        if not self.binding_ok:
+            return "binding"
+        if not self.exec_ok:
+            return "exec"
+        if self.check_exit != 0:
+            return "check"
+        return None if self.budget_ok else "budget"
+
+    def row(self) -> dict[str, object]:
+        stage = self.failed_stage
+        result = asdict(self)
+        # These completion flags distinguish partial stages while the trial runs.
+        del result["setup_ok"], result["binding_ok"]
+        if self.error is None:
+            del result["error"]
+        return {
+            **result,
+            "budget_ok": self.budget_ok,
+            "failed_stage": stage,
+            "accepted": stage is None,
+        }
+
+
+def run_live_case(trial: Trial, directory: Path, config: Path, timeout: int) -> None:
+    """Compile one skill and record the evidence available at each stage."""
+    copied_skill = stage_package(Path(trial.skill), directory)
+    # Staging materializes links and excludes generated files. Hash what calcify sees.
+    trial.skill_sha256 = sha256_hex(copied_skill.read_bytes())
+    try:
+        trial.resources = {entry.path: entry.sha256 for entry in discover_resources(copied_skill)}
+    except (OSError, ValueError) as error:
+        trial.error = f"could not discover staged resources: {error}"
+        return
     recipe, trace = directory / "recipe.py", directory / "compiler-trace.json"
     cli = [sys.executable, "-m", "calcifier.cli"]
-    run_command(
+    trial.compile_ok = run_command(
         [*cli, "calcify", str(copied_skill), "--output", str(recipe)]
         + ["--agent-config", str(config), "--compiler-trace", str(trace)],
         directory,
         "calcify",
         timeout,
     )
-    try:
-        payload = json.loads(trace.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        payload = {}
-    dry_run = next(
-        (e["status"] for e in reversed(payload.get("events", [])) if e["phase"] == "dry_run"),
-        "not run",
-    )
-    linted = recipe.is_file() and run_command(
-        [*cli, "lint", str(recipe), "--portable"], directory, "lint", timeout
-    )
-    return {
-        "skill": str(skill),
-        "outcome": payload.get("outcome", "failed"),
-        "model_calls": payload.get("model_calls"),
-        "wall_seconds": payload.get("wall_seconds"),
-        "lint": linted,
-        "dry_run": dry_run,
-        "inputs": recipe_inputs(recipe),
-    }
-
-
-def live_accepted(result: dict[str, object]) -> bool:
-    calls, seconds = result["model_calls"], result["wall_seconds"]
-    return (
-        result["outcome"] == "compiled"
-        and isinstance(calls, int)
-        and calls <= LIVE_LIMITS["model_calls"]
-        and isinstance(seconds, int | float)
-        and seconds <= LIVE_LIMITS["wall_seconds"]
-        and result["exec_ok"] is True
-        and result["check_exit"] == 0
-    )
+    if recipe.is_file():
+        trial.recipe_sha256 = sha256_hex(recipe.read_bytes())
+    trial.read_compiler_trace(trace)
+    if trial.compile_ok and trial.recipe_sha256 is not None:
+        trial.lint = run_command(
+            [*cli, "lint", str(recipe), "--portable"], directory, "lint", timeout
+        )
+    trial.inputs = recipe_inputs(recipe)
+    if not trial.compile_ok:
+        trial.error = "calcify command failed (see calcify.stderr)"
+    elif trial.outcome == "compiled":
+        if trial.recipe_sha256 is None:
+            trial.error = "calcify did not produce a recipe"
+        elif trial.budget_ok is None:
+            trial.error = "missing or invalid compiler metrics"
 
 
 @dataclass(frozen=True)
 class Fixture:
     directory: Path
+    fixture_sha256: str
     skill: Path
     request: str
     check: list[str]
@@ -284,7 +387,8 @@ def fixture_strings(value: object, name: str, *, command: bool = False) -> list[
 
 
 def load_fixture(directory: Path) -> Fixture:
-    payload = json.loads((directory / "fixture.json").read_bytes())
+    source = (directory / "fixture.json").read_bytes()
+    payload = json.loads(source)
     required = {"skill", "request", "check"}
     allowed = required | {"setup", "path_prepend", "exec_timeout_seconds"}
     if not isinstance(payload, dict) or required - payload.keys():
@@ -303,6 +407,7 @@ def load_fixture(directory: Path) -> Fixture:
         )
     return Fixture(
         directory=directory,
+        fixture_sha256=sha256_hex(source),
         skill=Path(skill).resolve(),
         request=request,
         check=fixture_strings(payload["check"], "check", command=True),
@@ -332,27 +437,11 @@ def fixture_command(
     argv: list[str], case: Path, name: str, timeout: int | float, environment: dict[str, str]
 ) -> int | None:
     """Run an argv command in the workspace, preserving its exit code and both streams."""
-    with (
-        (case / f"{name}.stdout").open("wb") as stdout,
-        (case / f"{name}.stderr").open("wb") as stderr,
-    ):
-        try:
-            return subprocess.run(
-                argv,
-                cwd=case / "workspace",
-                env=environment,
-                stdout=stdout,
-                stderr=stderr,
-                timeout=timeout,
-                check=False,
-            ).returncode
-        except (subprocess.TimeoutExpired, OSError) as error:
-            stderr.write(str(error).encode("utf-8"))
-            return None
+    return _logged_command(argv, case, name, timeout, environment, cwd=case / "workspace")
 
 
 def bind_inputs(
-    fixture: Fixture, case: Path, config: Path, signature: dict[str, Any]
+    fixture: Fixture, case: Path, configuration: AgentConfiguration, signature: dict[str, Any]
 ) -> dict[str, Any]:
     """Ask the configured worker for a structured input mapping using the existing transport."""
     prompt = (
@@ -371,7 +460,7 @@ def bind_inputs(
         )
     )
     (case / "binding-prompt.txt").write_text(prompt, encoding="utf-8")
-    worker = configured_registry(load_agent_config(config), ("worker",)).get("worker")
+    worker = configured_registry(configuration, ("worker",)).get("worker")
     return worker.structured(
         prompt,
         annotation=dict[str, Any],
@@ -388,10 +477,19 @@ def validate_binding(signature: dict[str, Any], bound: dict[str, Any]) -> None:
         raise ValueError(f"missing required inputs: {sorted(missing)}")
 
 
-def run_result(case: Path, exit_code: int | None) -> dict[str, Any]:
-    """Extract the return value and named emits from the execution trace, including failures."""
+def run_result(
+    case: Path, exit_code: int | None, *, recipe_sha256: str, configuration_hash: str
+) -> dict[str, Any]:
+    """Credit a successful execution only for the compiled bytes and recorded roles."""
     try:
         payload = json.loads((case / "run-trace.json").read_bytes())
+        if payload["ok"] is True:
+            if payload["state"] != "completed":
+                raise ValueError("execution trace is incomplete")
+            if payload["recipe"]["hash"] != recipe_sha256:
+                raise ValueError("executed recipe differs from the compiled recipe")
+            if payload["agent_runtime"]["configuration_hash"] != configuration_hash:
+                raise ValueError("execution used a different agent configuration")
         result = {
             "ok": payload["ok"] is True,
             "error": payload["error"],
@@ -409,11 +507,8 @@ def run_result(case: Path, exit_code: int | None) -> dict[str, Any]:
     return result
 
 
-def execute_fixture(
-    fixture: Fixture, case: Path, config: Path, timeout: int, result: dict[str, Any]
-) -> None:
+def execute_fixture(fixture: Fixture, case: Path, config: Path, timeout: int, trial: Trial) -> None:
     """Populate setup, binding, execution and check results, stopping at the first failure."""
-    result["failed_stage"] = "setup"
     workspace = case / "workspace"
     source = fixture.directory / "workspace"
     if source.exists():
@@ -432,12 +527,13 @@ def execute_fixture(
         != 0
     ):
         return
-    result["failed_stage"] = "binding"
+    trial.setup_ok = True
     signature = recipe_signature(case / "recipe.py")
-    bound = bind_inputs(fixture, case, config, signature)
-    result["bound_inputs"] = bound
+    configuration = load_agent_config(config)
+    bound = bind_inputs(fixture, case, configuration, signature)
+    trial.bound_inputs = bound
     validate_binding(signature, bound)
-    result["failed_stage"] = "exec"
+    trial.binding_ok = True
     command = [
         sys.executable,
         "-m",
@@ -455,50 +551,123 @@ def execute_fixture(
     for name, value in bound.items():
         raw = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         command.extend(["--input", f"{name}={raw}"])
+    trial.exec_provider_versions = _provider_versions(configuration, cwd=workspace, env=environment)
+    if (
+        trial.recipe_sha256 is None
+        or sha256_hex((case / "recipe.py").read_bytes()) != trial.recipe_sha256
+    ):
+        raise ValueError("compiled recipe changed before execution")
     started = time.monotonic()
     exit_code = fixture_command(command, case, "exec", fixture.exec_timeout_seconds, environment)
-    result["exec_seconds"] = time.monotonic() - started
-    execution = run_result(case, exit_code)
-    result["exec_ok"] = exit_code == 0 and execution["ok"]
-    if not result["exec_ok"]:
-        result["error"] = execution["error"] or f"exec exit={exit_code}"
+    trial.exec_seconds = time.monotonic() - started
+    execution = run_result(
+        case,
+        exit_code,
+        recipe_sha256=trial.recipe_sha256,
+        configuration_hash=trial.configuration_hash,
+    )
+    trial.exec_ok = exit_code == 0 and execution["ok"]
+    if not trial.exec_ok:
+        trial.error = execution["error"] or f"exec exit={exit_code}"
         return
-    result["failed_stage"] = "check"
     environment.update(
         CALCIFIER_RESULT=str(case / "run-result.json"),
         CALCIFIER_WORKSPACE=str(workspace),
         CALCIFIER_FIXTURE=str(fixture.directory),
     )
-    result["check_exit"] = fixture_command(
+    trial.check_exit = fixture_command(
         expand_fixture(fixture.check, fixture, case), case, "check", timeout, environment
     )
-    if result["check_exit"] == 0:
-        result["failed_stage"] = None if live_accepted(result) else "compile"
 
 
 def run_fixture_case(
-    fixture: Fixture, case: Path, config: Path, timeout: int, repeat: int
+    fixture: Fixture,
+    case: Path,
+    config: Path,
+    timeout: int,
+    repeat: int,
+    *,
+    configuration_hash: str,
 ) -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "fixture": fixture.directory.name,
-        "repeat": repeat,
-        "failed_stage": "compile",
-        "bound_inputs": {},
-        "exec_seconds": None,
-        "exec_ok": False,
-        "check_exit": None,
-        "outcome": "failed",
-        "model_calls": None,
-        "wall_seconds": None,
-    }
+    trial = Trial(
+        fixture=fixture.directory.name,
+        repeat=repeat,
+        configuration_hash=configuration_hash,
+        skill=str(fixture.skill),
+    )
     try:
-        result.update(run_live_case(fixture.skill, case, config, timeout))
-        if result["outcome"] == "compiled":
-            execute_fixture(fixture, case, config, timeout, result)
+        run_live_case(trial, case, config, timeout)
+        if trial.can_execute:
+            execute_fixture(fixture, case, config, timeout, trial)
     except (CalcifierError, OSError, ValueError, SyntaxError) as error:
-        result["error"] = str(error)
-    result["accepted"] = live_accepted(result)
-    return result
+        trial.error = str(error)
+    return trial.row()
+
+
+def _version_line(argv: list[str], *, cwd: Path, env: dict[str, str] | None = None) -> str | None:
+    """Best-effort metadata only. Never probe an arbitrary adapter command."""
+    try:
+        result = run_process(argv, cwd=cwd, env=env, timeout_seconds=5, max_output_bytes=4096)
+    except ProcessError:
+        return None
+    lines = result.stdout.decode("utf-8", errors="replace").strip().splitlines()
+    return lines[0] if result.returncode == 0 and lines else None
+
+
+def _provider_versions(
+    configuration: AgentConfiguration, *, cwd: Path, env: dict[str, str] | None = None
+) -> dict[str, str | None]:
+    builtins = {route.builtin for route in configuration.routes.values() if route.builtin}
+    versions: dict[str, str | None] = {}
+    for name in sorted(builtins):
+        binary = name
+        if env is not None:
+            # On Windows, Popen's env and cwd do not affect executable lookup.
+            path = os.pathsep.join(str(cwd / entry) for entry in os.get_exec_path(env))
+            binary = shutil.which(name, path=path)
+        versions[name] = _version_line([binary, "--version"], cwd=cwd, env=env) if binary else None
+    return versions
+
+
+def _run_manifest(
+    fixtures: list[Fixture], config: Path, timeout: int, repeat: int
+) -> dict[str, Any]:
+    configuration = load_agent_config(config)
+    versions = _provider_versions(configuration, cwd=Path.cwd())
+    return {
+        "version": 1,
+        "calcifier": __version__,
+        "revision": _version_line(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[1]
+        ),
+        "python": sys.version,
+        "platform": platform.platform(),
+        "configuration_hash": configuration.fingerprint(),
+        "provider_version_scope": "runner",
+        "roles": {
+            name: {
+                "provider": route.builtin or "command",
+                "version": versions.get(route.builtin) if route.builtin else None,
+                "model": route.model,
+                "reasoning_effort": route.reasoning_effort,
+                "timeout_seconds": route.timeout_seconds,
+            }
+            for name, route in configuration.routes.items()
+        },
+        "limits": LIVE_LIMITS,
+        "required_share": REQUIRED_SHARE,
+        "timeout_seconds": timeout,
+        "repeat": repeat,
+        "fixtures": {
+            fixture.directory.name: {
+                "fixture_sha256": fixture.fixture_sha256,
+                "skill_sha256": None,
+                "resources": None,
+                "exec_timeout_seconds": fixture.exec_timeout_seconds,
+            }
+            for fixture in fixtures
+        },
+    }
 
 
 def run_live_acceptance(
@@ -515,49 +684,85 @@ def run_live_acceptance(
         output.is_relative_to(package_root(fixture.skill)) for fixture in selected
     ):
         raise ValueError("output must be outside fixtures and source packages")
+    # The CLI and binder load their roles separately. Give them the same bytes
+    # across all repetitions without retaining adapter commands in the evidence.
+    with tempfile.TemporaryDirectory(prefix="calcifier-acceptance-") as directory:
+        snapshot = Path(directory).resolve() / "agents.json"
+        snapshot.write_bytes(config.read_bytes())
+        return _run_trials(selected, output, snapshot, timeout, repeat)
+
+
+def _run_trials(
+    selected: list[Fixture], output: Path, config: Path, timeout: int, repeat: int
+) -> list[dict[str, object]]:
     output.mkdir(parents=True, exist_ok=False)
+    manifest = _run_manifest(selected, config, timeout, repeat)
+
+    def save_manifest() -> None:
+        atomic_write(
+            output / "manifest.json", (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
+        )
+
+    save_manifest()
     results = []
     with (output / "results.jsonl").open("w", encoding="utf-8") as log:
         for fixture in selected:
             for iteration in range(1, repeat + 1):
                 case = output / f"sample-{len(results) + 1:04d}"
-                result = run_fixture_case(fixture, case, config, timeout, iteration)
+                result = run_fixture_case(
+                    fixture,
+                    case,
+                    config,
+                    timeout,
+                    iteration,
+                    configuration_hash=manifest["configuration_hash"],
+                )
                 log.write(json.dumps(result) + "\n")
                 log.flush()
                 results.append(result)
+                if iteration == 1:
+                    manifest["fixtures"][fixture.directory.name].update(
+                        skill_sha256=result["skill_sha256"], resources=result["resources"]
+                    )
+                    save_manifest()
                 verdict = "ACCEPTED" if result["accepted"] else "rejected"
                 print(
                     f"{verdict} {result['fixture']} repeat={iteration}: "
-                    f"outcome={result['outcome']} "
+                    f"compile_ok={result['compile_ok']} outcome={result['outcome']} "
                     f"calls={result['model_calls']} seconds={result['wall_seconds']} "
                     f"lint={result.get('lint')} dry_run={result.get('dry_run')} "
                     f"failed_stage={result['failed_stage']}",
                     flush=True,
                 )
-    summary = {
+    summary = _trial_counts(results)
+    summary["fixtures"] = {
+        fixture.directory.name: _trial_counts(
+            [result for result in results if result["fixture"] == fixture.directory.name]
+        )
+        for fixture in selected
+    }
+    (output / "SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return results
+
+
+def _trial_counts(results: list[dict[str, object]]) -> dict[str, Any]:
+    """Report budget misses even when execution or an independent check also failed."""
+    return {
         "accepted": sum(bool(result["accepted"]) for result in results),
         "total": len(results),
-        "fixtures": {
-            fixture.directory.name: {
-                "accepted": sum(
-                    bool(result["accepted"])
-                    for result in results
-                    if result["fixture"] == fixture.directory.name
-                ),
-                "total": repeat,
-            }
-            for fixture in selected
-        },
         "failed_stage": {
             str(stage) if stage is not None else "null": sum(
                 result["failed_stage"] == stage for result in results
             )
-            for stage in ("compile", "binding", "setup", "exec", "check", None)
+            for stage in ("compile", "binding", "setup", "exec", "check", "budget", None)
+        },
+        "budget_misses": sum(result["budget_ok"] is False for result in results),
+        "dry_run": {
+            status: sum(result.get("dry_run", "not run") == status for result in results)
+            for status in ("passed", "failed", "unverified", "not run")
         },
         "baseline_fallbacks": sum(result["outcome"] == "baseline_retained" for result in results),
     }
-    (output / "SUMMARY.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    return results
 
 
 def run_acceptance(
@@ -607,6 +812,7 @@ def positive_repeat(value: str) -> int:
     return repeat
 
 
+@graceful_termination()
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
