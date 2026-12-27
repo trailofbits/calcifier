@@ -125,8 +125,8 @@ def test_a_clean_recipe_has_no_ty_findings() -> None:
     ("source", "rule"),
     [
         ("value = missing  # type: ignore\n", "unresolved-reference"),
-        ("import _calcifier_missing_module\n", "unresolved-import"),
-        ("value = 1\nvalue()\n", "call-non-callable"),
+        ("import _calcifier_missing_module\n", "import-not-found"),
+        ("value = 1\nvalue()\n", "not-callable"),
         ("def run(value: int) -> int:\n    return value\nrun()\n", "missing-argument"),
         (
             "def run(value: int) -> int:\n    return value\nrun(value=1, extra=2)\n",
@@ -288,7 +288,7 @@ def test_agent_calls_return_their_output_type() -> None:
 
     assert type_check_source(_AGENT_CALLS) == ()
     (finding,) = type_check_source(misuse)
-    assert finding.actual.startswith("ty[call-non-callable]: ")
+    assert finding.actual.startswith("ty[not-callable]: ")
     assert "`Review`" in finding.actual
 
 
