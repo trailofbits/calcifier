@@ -16,6 +16,7 @@ from calcifier.clock import SuspendAwareTimer
 from calcifier.compiler_activity import (
     CompilationLimitError,
     CompilerDeadline,
+    compiler_activity_payload,
     compiler_request_count,
     compiler_timeout,
 )
@@ -72,6 +73,31 @@ def test_early_repair_accepts_without_reserved_review_capacity(tmp_path, monkeyp
     artifact = prepare_artifact(skill, registry, max_compiler_calls=2)
     assert len(compiler.calls) == 2
     assert not is_baseline(artifact.source)
+
+
+def test_wall_time_uses_the_deadline_clock_from_setup_through_selection(tmp_path, monkeypatch):
+    skill, registry, compiler, elapsed = timed_compilation(
+        tmp_path, monkeypatch, [draft_response(_GOOD_RECIPE)]
+    )
+    activity = AgentActivity()
+    checkpoints = []
+
+    def observe(event):
+        if event["status"] == "prepared":
+            elapsed[0] += 301
+        if event["status"] == "request_started":
+            checkpoints.append(compiler_activity_payload(activity)["wall_seconds"])
+            elapsed[0] += 2
+
+    activity.event_callback = observe
+    result = prepare_artifact(skill, registry, activity=activity, compilation_timeout=900)
+
+    assert result.outcome == "compiled" and len(compiler.calls) == 1
+    assert checkpoints == [301]
+    activity.events.clear()
+    payload = compiler_activity_payload(activity)
+    assert payload["wall_seconds"] == 303
+    assert payload["dry_run"] == "passed"
 
 
 @pytest.mark.parametrize("accepted", [False, True])
@@ -161,11 +187,44 @@ def test_expiry_keeps_baseline_without_late_publication(
     assert is_baseline(artifact.source)
     assert artifact.source == checked[0]
     assert artifact.outcome == activity.outcome == "baseline_retained"
-    assert activity.dry_run is None
-    assert repair_module.render_dry_run(activity) == "dry run: not run"
+    assert activity.dry_run is not None and activity.dry_run == artifact.dry_run
+    assert activity.dry_run.status == "unverified" and activity.dry_run.step == "deliver"
+    assert repair_module.render_dry_run(activity).startswith("dry run: unverified")
+    runs = [event["status"] for event in activity.events if event["phase"] == "dry_run"]
+    assert runs == (["unverified"] if expires_after == "setup" else ["passed", "unverified"])
+    payload = compiler_activity_payload(activity)
+    assert payload["dry_run"] == "unverified"
+    assert payload["wall_seconds"] == 900
     assert len(compiler.calls) == compiler_request_count(activity) == expected_calls
     assert "shared 900-second wall budget" in str(activity.events[-1]["detail"])
     assert not any(event["status"] == "replaced" for event in activity.events)
+
+
+def test_interrupted_fallback_cannot_credit_a_discarded_draft(tmp_path, monkeypatch):
+    skill, registry, _, elapsed = timed_compilation(
+        tmp_path, monkeypatch, [draft_response(_GOOD_RECIPE)]
+    )
+    runs = []
+
+    def interrupt_fallback(event):
+        if event["phase"] == "dry_run":
+            runs.append(event["status"])
+            if len(runs) == 1:
+                elapsed[0] = 900  # Reject the validated draft at the final deadline check.
+            else:
+                elapsed[0] += 1
+                raise KeyboardInterrupt
+
+    activity = AgentActivity(event_callback=interrupt_fallback)
+    with pytest.raises(KeyboardInterrupt):
+        prepare_artifact(skill, registry, activity=activity, compilation_timeout=900)
+
+    assert runs == ["passed", "unverified"]
+    payload = compiler_activity_payload(activity)
+    assert payload["outcome"] == "interrupted"
+    assert payload["wall_seconds"] == 901
+    assert payload["dry_run"] is None and activity.dry_run is None
+    assert activity.events[-1]["status"] == "interrupted"
 
 
 @pytest.mark.parametrize(

@@ -14,6 +14,7 @@ import calcifier.dry_run as dry_run
 from calcifier import composition
 from calcifier.dry_run import DryRunResult, dry_run_recipe
 from calcifier.hashing import sha256_hex
+from calcifier.metadata import attach_metadata
 from calcifier.outputs import output_type, parse_response, strict_schema_for, synthesize, word_count
 from calcifier.recipe import RecipeRun
 from calcifier.run_result import RunException
@@ -515,14 +516,45 @@ def test_the_harness_skips_a_recipe_whose_inputs_it_cannot_synthesize(
 def test_only_the_staged_candidate_resolves_children_from_the_destination(
     tmp_path: Path,
 ) -> None:
-    candidate = tmp_path / "staging" / "candidate.py"
-    recipe_path = tmp_path / "skill" / ".calcifier" / "recipe.py"
-    child = recipe_path.with_name("child.py")
-    resolve = dry_run._parent_at_destination(candidate, recipe_path)
+    skill = _skill(tmp_path)
+    destination = skill.parent / ".calcifier" / "recipe.py"
+    child = destination.parent / "nested" / "child.py"
+    grandchild = child.with_name("grandchild.py")
+    child.parent.mkdir(parents=True)
+    destination.write_bytes(b"raise AssertionError('loaded the old recipe')\n")
+    leaf = "from calcifier import recipe\n@recipe\ndef leaf() -> str:\n    return __file__\n"
+    grandchild.write_bytes(attach_metadata(leaf, skill, recipe_path=grandchild).encode())
+    source = """\
+from calcifier import call_recipe, recipe
 
-    assert resolve(candidate) == recipe_path
-    # A child calling its own children resolves them from its own file.
-    assert resolve(child) == child
+@recipe
+def delegate() -> str:
+    return call_recipe("grandchild.py", {}).output
+"""
+    child.write_bytes(
+        attach_metadata(
+            source, skill, recipe_path=child, subrecipes={"leaf": str(grandchild)}
+        ).encode()
+    )
+    entry = f"""\
+from calcifier import call_recipe, recipe
+
+AT_IMPORT = __file__
+
+@recipe
+def run() -> str:
+    assert AT_IMPORT == __file__ == {str(destination)!r}
+    output = call_recipe("nested/child.py", {{}}).output
+    assert output == {str(grandchild)!r}
+    return output
+"""
+    candidate = attach_metadata(
+        entry, skill, recipe_path=destination, subrecipes={"delegate": str(child)}
+    )
+    result = dry_run_recipe(candidate, skill_path=skill, recipe_path=destination)
+
+    assert result == DryRunResult("passed")
+    assert destination.read_bytes() == b"raise AssertionError('loaded the old recipe')\n"
 
 
 def test_relative_skill_and_recipe_paths_are_absolute_in_the_staged_process(

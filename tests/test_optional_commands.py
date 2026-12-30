@@ -13,7 +13,7 @@ from calcifier.prompts import build_prompt
 from calcifier.recipe import load_recipe
 from calcifier.registry import Registry
 from calcifier.subprocesses import ProcessError, ProcessOutputLimitError, ProcessTimeoutError
-from calcifier.trace import active_run
+from calcifier.trace import active_run, step_frame
 from tests.support.compiler import registry_emitting, source_sequence
 
 _ENVIRONMENT_RUNNER = b"""import sys
@@ -152,6 +152,75 @@ def test_local_timeout_and_exhausted_shared_budget_are_distinct(monkeypatch, exh
     if not exhausted:
         assert isinstance(caught.value, RecipeError)
         assert caught.value.command_failure == "timeout"
+
+
+@pytest.mark.parametrize("expires_during", ["checkpoint", "supervision"])
+def test_command_rechecks_the_budget_before_launch(tmp_path, monkeypatch, expires_during):
+    from calcifier import subprocesses
+
+    marker = tmp_path / "launched"
+    argv = [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"]
+    events = []
+    remaining = 5.0
+
+    def checkpoint(event, ctx):
+        nonlocal remaining
+        events.append(event)
+        if event == "side-effect" and expires_during == "checkpoint":
+            remaining = 0.0
+
+    start = subprocesses._start_process
+
+    def before_start(*args, **kwargs):
+        nonlocal remaining
+        if expires_during == "supervision":
+            remaining = 0.0
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(BudgetState, "remaining_wall_seconds", lambda self: remaining)
+    monkeypatch.setattr(subprocesses, "_start_process", before_start)
+    with (
+        active_run(budget_state=BudgetState(Budget(None, 5)), checkpoint=checkpoint) as ctx,
+        step_frame("command", str, {}),
+        pytest.raises(BudgetExceeded, match="wall-clock budget exhausted"),
+    ):
+        run_command(argv, timeout_seconds=10)
+
+    assert not marker.exists()
+    (effect,) = ctx.records[0].side_effects
+    assert not effect.completed and effect.error == "BudgetExceeded"
+    assert events[:2] == ["side-effect", "side-effect-failed"]
+
+
+def test_command_timeout_uses_only_the_budget_left_after_recording_the_effect(monkeypatch):
+    from calcifier.subprocesses import ProcessResult
+
+    remaining = 5.0
+    timeouts = []
+
+    def checkpoint(event, ctx):
+        nonlocal remaining
+        if event == "side-effect":
+            remaining = 1.25
+        elif event == "side-effect-complete":
+            remaining = 0.0
+
+    def complete(argv, *, timeout_seconds, **kwargs):
+        timeouts.append(timeout_seconds)
+        return ProcessResult(tuple(argv), 0, b"", b"")
+
+    monkeypatch.setattr(BudgetState, "remaining_wall_seconds", lambda self: remaining)
+    monkeypatch.setattr("calcifier.mutations.run_process", complete)
+    with (
+        active_run(budget_state=BudgetState(Budget(None, 5)), checkpoint=checkpoint) as ctx,
+        step_frame("command", str, {}),
+        pytest.raises(BudgetExceeded, match="wall-clock budget exhausted"),
+    ):
+        run_command(["neutral-tool"], timeout_seconds=10)
+
+    assert timeouts == [1.25]
+    (effect,) = ctx.records[0].side_effects
+    assert effect.completed and effect.error is None
 
 
 def test_fallback_cannot_start_after_shared_budget_expires(tmp_path, monkeypatch):

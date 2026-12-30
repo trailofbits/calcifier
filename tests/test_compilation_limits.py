@@ -8,7 +8,7 @@ import pytest
 
 from calcifier import cli
 from calcifier.agent_events import AgentActivity
-from calcifier.artifact import prepare_artifact
+from calcifier.artifact import calcify_file, prepare_artifact
 from calcifier.baseline import is_baseline
 from calcifier.compiler_activity import compiler_activity_payload
 from calcifier.diagnostics import CalcifyError
@@ -93,6 +93,24 @@ def test_cli_passes_shared_limit_through_artifact_preparation(tmp_path, monkeypa
     assert timeouts == [1200]
 
 
+def test_invalid_skill_encoding_ends_the_compiler_trace_before_any_calls(
+    tmp_path, monkeypatch, capsys
+):
+    skill, registry, compiler, _ = timed_compilation(tmp_path, monkeypatch, [])
+    skill.write_bytes(b"# Invalid\n\xff\n")
+    trace = tmp_path / "trace.json"
+    monkeypatch.setattr(cli, "_registry_for_args", lambda *_: registry)
+
+    assert cli.main(["calcify", str(skill), "--compiler-trace", str(trace)]) == 1
+    payload = json.loads(trace.read_bytes())
+    assert payload["outcome"] == "failed" and payload["dry_run"] is None
+    assert payload["model_calls"] == 0 and compiler.calls == []
+    assert payload["events"][-1]["status"] == "failed"
+    assert "UTF-8" in payload["events"][-1]["detail"]
+    assert "UTF-8" in capsys.readouterr().err
+    assert not (tmp_path / ".calcifier" / "recipe.py").exists()
+
+
 def test_interrupted_repair_checkpoints_wall_time_and_known_partial_usage(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -126,6 +144,8 @@ def test_interrupted_repair_checkpoints_wall_time_and_known_partial_usage(tmp_pa
         cli.main(["calcify", str(skill), "--compiler-trace", str(trace)])
     payload = json.loads(trace.read_text(encoding="utf-8"))
     assert payload["outcome"] == "interrupted"
+    assert payload["dry_run"] is None
+    assert [e["status"] for e in payload["events"]].count("interrupted") == 1
     assert payload["wall_seconds"] == 880
     assert payload["model_calls"] == 4
     assert payload["usage"]["input_tokens"] == 6
@@ -136,7 +156,11 @@ def test_interrupted_repair_checkpoints_wall_time_and_known_partial_usage(tmp_pa
     assert not (tmp_path / ".calcifier" / "recipe.py").exists()
 
 
-def test_recipe_write_failure_is_not_reported_as_successful_optimization(tmp_path, monkeypatch):
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("caller", ["api", "cli"])
+def test_recipe_write_failure_is_not_reported_as_successful_optimization(
+    tmp_path, monkeypatch, interrupted, caller
+):
     from calcifier.artifact import atomic_write
 
     skill, registry, compiler, _ = timed_compilation(
@@ -146,15 +170,34 @@ def test_recipe_write_failure_is_not_reported_as_successful_optimization(tmp_pat
 
     def cannot_publish(path, data):
         if path.name == "recipe.py":
+            if interrupted:
+                raise KeyboardInterrupt
             raise OSError("recipe destination unavailable")
         atomic_write(path, data)
 
     monkeypatch.setattr("calcifier.artifact.atomic_write", cannot_publish)
     monkeypatch.setattr(cli, "_registry_for_args", lambda *_: registry)
-    assert cli.main(["calcify", str(skill), "--compiler-trace", str(trace)]) == 1
-    payload = json.loads(trace.read_text(encoding="utf-8"))
-    assert payload["outcome"] == "failed"
-    assert "recipe destination unavailable" in payload["events"][-1]["detail"]
+    if caller == "api":
+        activity = AgentActivity()
+        with pytest.raises(KeyboardInterrupt if interrupted else OSError):
+            calcify_file(skill, registry, activity=activity)
+        payload = compiler_activity_payload(activity)
+    else:
+        argv = ["calcify", str(skill), "--compiler-trace", str(trace)]
+        if interrupted:
+            with pytest.raises(KeyboardInterrupt):
+                cli.main(argv)
+        else:
+            assert cli.main(argv) == 1
+        payload = json.loads(trace.read_text(encoding="utf-8"))
+    assert payload["outcome"] == ("interrupted" if interrupted else "failed")
+    assert payload["dry_run"] is None
+    events = payload["events"]
+    assert isinstance(events, list)
+    assert events[-1]["status"] == payload["outcome"]
+    assert any(e["phase"] == "dry_run" and e["status"] == "passed" for e in events)
+    if not interrupted:
+        assert "recipe destination unavailable" in events[-1]["detail"]
     assert len(compiler.calls) == 1
     assert not (tmp_path / ".calcifier" / "recipe.py").exists()
 

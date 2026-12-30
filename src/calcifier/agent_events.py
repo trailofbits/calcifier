@@ -78,6 +78,19 @@ class AgentActivity:
     usage_reported_attempts: dict[str, int] = field(default_factory=dict)
     _active_timer: SuspendAwareTimer | None = field(default=None, repr=False, compare=False)
 
+    @contextmanager
+    def measure_time(self, timer: SuspendAwareTimer | None = None):
+        """Count a shared interval once even when several stages collect events."""
+        if self._active_timer is not None:
+            yield
+            return
+        self._active_timer = timer or SuspendAwareTimer.start()
+        try:
+            yield
+        finally:
+            self.duration_seconds += self._active_timer.elapsed()
+            self._active_timer = None
+
     def elapsed_seconds(self) -> float:
         """Include the running capture in incremental checkpoints."""
         return self.duration_seconds + (
@@ -115,16 +128,13 @@ _ACTIVITY_LOCK = threading.RLock()
 
 @contextmanager
 def capture_agent_activity(activity: AgentActivity):
-    """Capture agent activity in ``activity``, including failed invocations."""
+    """Capture agent activity, including failed invocations, on the caller's clock."""
     collectors = _ACTIVITY_COLLECTORS.get()
     token = _ACTIVITY_COLLECTORS.set((*collectors, activity))
-    timer = SuspendAwareTimer.start()
-    previous_timer, activity._active_timer = activity._active_timer, timer
     try:
-        yield activity
+        with activity.measure_time():
+            yield activity
     finally:
-        activity.duration_seconds += timer.elapsed()
-        activity._active_timer = previous_timer
         _ACTIVITY_COLLECTORS.reset(token)
 
 

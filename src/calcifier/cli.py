@@ -38,7 +38,7 @@ from .recipe import (
 from .registry import Registry, configured_registry
 from .side_effects import DryRunMode
 from .source_quality import PYTHON_VERSION_CHOICES
-from .subprocesses import ProcessError, ProcessResult, run_process
+from .subprocesses import ProcessError, ProcessResult, graceful_termination, run_process
 from .tools import (
     ToolConfigError,
     ToolRegistry,
@@ -417,6 +417,7 @@ def _cmd_calcify(args: argparse.Namespace) -> int:
         render_summary,
         write_compiler_trace,
     )
+    from .compiler_activity import record_compiler_error
 
     if not args.skill.is_file():
         print(f"error: {args.skill} is not a file", file=sys.stderr)
@@ -449,10 +450,10 @@ def _cmd_calcify(args: argparse.Namespace) -> int:
             activity=activity,
             python_version=args.python_version,
         )
-    except (CalcifyError, AgentError, RecipeError, OSError) as exc:
-        if activity.outcome != "failed":
-            activity.outcome = "failed"
-            activity.record_event("compiler", "failed", detail=str(exc))
+    except (KeyboardInterrupt, CalcifyError, AgentError, RecipeError, OSError) as exc:
+        record_compiler_error(activity, exc)
+        if isinstance(exc, KeyboardInterrupt):
+            raise
         print(f"calcify failed: {exc}", file=sys.stderr)
         print(render_compiler_activity(activity), file=sys.stderr)
         raise _CliExitError(ErrorFamily.COMPILATION) from exc
@@ -544,9 +545,7 @@ def _run_recipe(args: argparse.Namespace, *, verbose: bool) -> int:  # noqa: C90
     except (ValueError, OSError) as exc:
         print(str(exc), file=sys.stderr)
         raise _CliExitError(ErrorFamily.SETUP) from exc
-    from .graph import inspect_graph
-
-    graph = inspect_graph(args.recipe, entry_bytes=snapshot.data) if recipe_obj.composed else None
+    graph = recipe_obj._inspect_graph() if recipe_obj.composed else None
     roles = graph.agents if graph else recipe_obj.agent_names
     capabilities = graph.capabilities if graph else recipe_obj.capabilities
     reg = _registry_for_args(args, roles)
@@ -774,7 +773,9 @@ def main(argv: list[str] | None = None) -> int:
         ErrorFamily.VERIFICATION: 1,
     }
     try:
-        return handler(args)
+        # Preflight probes also launch process groups, before a recipe is active.
+        with graceful_termination():
+            return handler(args)
     except _CliExitError as exc:
         return exit_codes[exc.family]
     except CalcifierError as exc:
