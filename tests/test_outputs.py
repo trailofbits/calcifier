@@ -247,8 +247,8 @@ def test_output_type_serializes_nested_records_without_pydantic_imports():
         "verdicts": [{"approved": True, "reasoning": "confirmed"}],
         "note": None,
     }
-    assert review.model_dump() == expected  # ty: ignore[unresolved-attribute]
-    assert json.loads(review.model_dump_json(indent=2)) == expected  # ty: ignore[unresolved-attribute]
+    assert review.model_dump() == expected  # ty: ignore[missing-attribute]
+    assert json.loads(review.model_dump_json(indent=2)) == expected  # ty: ignore[missing-attribute]
 
 
 def test_output_type_reserves_serialization_methods():
@@ -456,8 +456,8 @@ def test_type_adapters_are_reused_across_model_dump_calls() -> None:
         value: int
 
     outputs._cached_adapter.cache_clear()
-    Cached(1).model_dump()  # ty: ignore[unresolved-attribute] - injected by @output_type
-    Cached(2).model_dump_json()  # ty: ignore[unresolved-attribute] - injected by @output_type
+    Cached(1).model_dump()  # ty: ignore[missing-attribute] - injected by @output_type
+    Cached(2).model_dump_json()  # ty: ignore[missing-attribute] - injected by @output_type
 
     info = outputs._cached_adapter.cache_info()
     assert (info.hits, info.misses) == (1, 1)

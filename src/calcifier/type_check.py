@@ -20,8 +20,8 @@ _TY_CONFIG = "[analysis]\nrespect-type-ignore-comments = false\n"
 _BLOCKING_TY_RULES = frozenset(
     {
         "unresolved-reference",
-        "unresolved-import",
-        "call-non-callable",
+        "import-not-found",
+        "not-callable",
         "missing-argument",
         "unknown-argument",
         "too-many-positional-arguments",

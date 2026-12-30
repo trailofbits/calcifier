@@ -280,7 +280,7 @@ def test_helper_result_misuse_is_rejected_before_any_runtime_model_call(
         (
             "verify_artifact(artifact)",
             "verify_artifact(artifact())",
-            "ty[call-non-callable]",
+            "ty[not-callable]",
         ),
     ],
 )

@@ -10,7 +10,7 @@ import pytest
 
 # scripts/ is not a package, so add it to sys.path explicitly for the import below.
 sys.path.insert(0, str(Path(__file__).parent.parent / "scripts"))
-import mutation_threshold  # ty: ignore[unresolved-import]  # noqa: E402
+import mutation_threshold  # ty: ignore[import-not-found]  # noqa: E402
 
 
 def _report(tmp_path: Path, name: str = "gremlins.json", **files: dict[str, int]) -> Path:
