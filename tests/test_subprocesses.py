@@ -274,17 +274,33 @@ def test_run_process_timeout_escalates_for_descendant_ignoring_sigterm(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process groups")
-@pytest.mark.parametrize("groups", [0, 1, 10])
-def test_cleanup_grants_at_most_one_extra_wait_for_nested_groups(tmp_path, monkeypatch, groups):
+@pytest.mark.parametrize(("before", "after"), [(0, 0), (1, 1), (10, 10), (1, 0), (0, 1)])
+def test_cleanup_grants_at_most_one_extra_wait_for_nested_groups(
+    tmp_path, monkeypatch, before, after
+):
     process = SimpleNamespace(pid=1234, poll=lambda: 0)
     signals, waits = [], []
     grace = subprocesses._TERMINATION_GRACE_SECONDS
+    term, kill = subprocesses.signal.SIGTERM, subprocesses.signal.SIGKILL
+
+    def register_groups(count):
+        for _ in range(count):
+            subprocesses._register_nested_group(stack)
+        assert subprocesses._has_nested_groups(lock.fileno()) is bool(count)
+
+    def signal_group(_pid, sig):
+        signals.append(sig)
+        # A supervisor may release its lock before flushing its trace, or
+        # finish registering a child after termination starts.
+        if sig == term and before != after:
+            stack.close()
+            register_groups(after)
 
     def wait(_process, seconds):
         waits.append((signals[-1], seconds))
         return False
 
-    monkeypatch.setattr(os, "killpg", lambda pid, sig: signals.append(sig))
+    monkeypatch.setattr(os, "killpg", signal_group)
     monkeypatch.setattr(subprocesses, "_wait_for_process_group_exit", wait)
     monkeypatch.setattr(
         subprocesses.SuspendAwareTimer, "start", lambda: SimpleNamespace(elapsed=lambda: grace)
@@ -293,17 +309,14 @@ def test_cleanup_grants_at_most_one_extra_wait_for_nested_groups(tmp_path, monke
     monkeypatch.setenv(subprocesses._SUPERVISION_LOCK, str(marker))
     with marker.open("w+b") as lock:
         with ExitStack() as stack:
-            for _ in range(groups):
-                subprocesses._register_nested_group(stack)
-            assert subprocesses._has_nested_groups(lock.fileno()) is bool(groups)
+            register_groups(before)
             subprocesses._terminate_process_group(
                 cast("subprocess.Popen[bytes]", process), lock=lock.fileno()
             )
         assert not subprocesses._has_nested_groups(lock.fileno())
 
-    term, kill = subprocesses.signal.SIGTERM, subprocesses.signal.SIGKILL
     assert signals == [term, kill]
-    assert waits == [(term, grace)] * (2 if groups else 1) + [(kill, grace)]
+    assert waits == [(term, grace)] * (2 if before or after else 1) + [(kill, grace)]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")

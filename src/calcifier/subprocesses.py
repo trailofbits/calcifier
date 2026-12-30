@@ -518,6 +518,9 @@ def _terminate_process_group(process: subprocess.Popen[bytes], *, lock: int | No
 
     exited = False
     try:
+        # A nested supervisor releases its lock after reaping its children,
+        # before it finishes writing its own trace.
+        had_nested_groups = _has_nested_groups(lock)
         _signal_process_group(process, signal.SIGTERM)
         timer = SuspendAwareTimer.start()
         try:
@@ -528,9 +531,9 @@ def _terminate_process_group(process: subprocess.Popen[bytes], *, lock: int | No
                 remaining = _TERMINATION_GRACE_SECONDS - timer.elapsed()
                 if remaining > 0:
                     exited = _wait_for_process_group_exit(process, remaining)
-            # Only an active child supervisor needs time to finish escalation
-            # and reap its groups. Allow one extra interval regardless of depth.
-            if not exited and _has_nested_groups(lock):
+            # Also cover groups registered during shutdown. Allow at most
+            # one extra interval regardless of depth.
+            if not exited and (had_nested_groups or _has_nested_groups(lock)):
                 exited = _wait_for_process_group_exit(process, _TERMINATION_GRACE_SECONDS)
     finally:
         if not exited:

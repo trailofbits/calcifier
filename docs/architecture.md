@@ -177,10 +177,12 @@ new process and its streams.
 On POSIX, each supervised command runs in its own process group. A nested
 Calcifier holds a shared lock on its supervisor's temporary file while it owns
 another group. The environment carries the file's name through ordinary wrappers
-that close inherited descriptors. If the group still holds that lock after
-SIGTERM and the initial grace period, the supervisor allows one extra interval
-to finish cleanup before sending SIGKILL. An overlapping interruption preserves
-the original deadline. Windows uses Job Objects to stop the process tree.
+that close inherited descriptors. If a nested Calcifier holds the lock when
+the supervisor sends SIGTERM or when the initial grace period expires, the
+supervisor waits up to one extra interval before sending SIGKILL. This gives
+the nested Calcifier time to reap its children, release the lock, and write
+its final trace. An overlapping interruption preserves the original deadline.
+Windows uses Job Objects to stop the process tree.
 
 | Modules | Responsibility |
 | ------- | -------------- |
